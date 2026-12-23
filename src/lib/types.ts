@@ -610,10 +610,9 @@ export interface CriminalExtractionCandidateReviewResult {
 }
 
 export interface CriminalCaseReextractReport {
-  cached_count: number;
-  scheduled_ocr_count: number;
-  failed_count: number;
-  errors: string[];
+  queued_text_count: number;
+  queued_source_count: number;
+  skipped_count: number;
 }
 
 export interface ReorderCaseStageItemsInput {
@@ -1067,6 +1066,9 @@ export interface MaterialProcessingBatch {
 }
 
 export interface MaterialProcessingItem {
+  textOnlyRetry: boolean;
+  ocrSucceeded: boolean;
+  skippedExecution: boolean;
   id: string;
   batchId: string;
   caseId: string;
@@ -1131,6 +1133,7 @@ export interface DocumentTag {
 
 /** 文档内搜索命中(2026-06-20)。对应 Rust `doc_search::SearchHit`。 */
 export interface SearchHit {
+  mode?: string;
   /** 命中页码(1-based);null = 文本无页码标记,无法定位(旧文档,重抽后支持) */
   page: number | null;
   snippet: string;

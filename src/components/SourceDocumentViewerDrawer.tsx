@@ -415,6 +415,14 @@ function PdfView({
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState("");
+  const searchVersion = useRef(0);
+  useEffect(() => {
+    searchVersion.current++;
+    setSearchHits(null);
+    setSearchError("");
+    setSearching(false);
+  }, [docId]);
 
   // 加载书签;有书签则默认跳到第一个(老板:优先显示书签位置)
   useEffect(() => {
@@ -478,14 +486,18 @@ function PdfView({
 
   const runSearch = async () => {
     const q = searchQuery.trim();
-    if (!q) return;
+    if (!q || searching) return;
+    const version = ++searchVersion.current;
+    setSearchHits(null);
+    setSearchError("");
     setSearching(true);
     try {
-      setSearchHits(await searchInDocument(docId, q));
-    } catch {
-      setSearchHits([]);
+      const hits = await searchInDocument(docId, q);
+      if (version === searchVersion.current) setSearchHits(hits);
+    } catch (error) {
+      if (version === searchVersion.current) setSearchError(String(error));
     } finally {
-      setSearching(false);
+      if (version === searchVersion.current) setSearching(false);
     }
   };
   const removeBookmark = async (id: string) => {
@@ -572,11 +584,17 @@ function PdfView({
           <div className="flex items-center gap-2">
             <input
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                searchVersion.current++;
+                setSearching(false);
+                setSearchError("");
+                setSearchHits(null);
+                setSearchQuery(e.target.value);
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") runSearch();
               }}
-              placeholder="输入关键词,回车搜索"
+              placeholder="支持汉字断行，空格分隔多个同页词"
               autoFocus
               className="min-w-0 flex-1 rounded border border-stone-300 px-2 py-1 outline-none focus:border-sky-400"
             />
@@ -588,10 +606,11 @@ function PdfView({
               {searching ? "搜索中…" : "搜索"}
             </button>
           </div>
+          {searchError && <p role="alert" className="mt-2 text-amber-700">{searchError}</p>}
           {searchHits && (
             <div className="mt-2 max-h-48 overflow-auto">
               {searchHits.length === 0 ? (
-                <p className="text-stone-400">没找到「{searchQuery}」。</p>
+                <p className="text-stone-400">没找到「{searchQuery}」。{ /\s/.test(searchQuery.trim()) && "多词搜索需要原文有分页信息，也可逐词查询。" }</p>
               ) : (
                 <ul className="space-y-1">
                   {searchHits.map((h, i) => (
@@ -612,6 +631,7 @@ function PdfView({
                         <span className="shrink-0 rounded bg-sky-100 px-1.5 py-0.5 font-medium text-sky-700">
                           {h.page ? `第 ${h.page} 页` : "未知页"}
                         </span>
+                        {h.mode && <span className="shrink-0 text-xs">{h.mode}</span>}
                         <span className="min-w-0 flex-1 truncate text-stone-600">{h.snippet}</span>
                         {h.count > 1 && (
                           <span className="shrink-0 text-stone-400">×{h.count}</span>

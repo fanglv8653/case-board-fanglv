@@ -263,6 +263,15 @@ pub async fn list_documents_by_case(
     .await
 }
 
+/// 模型只能接收律师已允许识别的来源。手动阅卷、源文件清单仍使用完整清单。
+pub async fn analysis_documents(
+    pool: &SqlitePool,
+    case_id: &str,
+) -> Result<Vec<Document>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM documents WHERE case_id=? AND id IN (SELECT id FROM recognition_allowed) ORDER BY stage,filename")
+        .bind(case_id).fetch_all(pool).await
+}
+
 /// 按 id 取单个文档(过滤软删)。单文档操作(重抽等)用。
 pub async fn get_document_by_id(
     pool: &SqlitePool,

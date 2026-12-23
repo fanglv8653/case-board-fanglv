@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::{opt_u32, require_str, Tool, ToolContext, ToolError, ToolResult};
-use crate::db::documents::list_documents_by_case;
+use crate::db::documents::analysis_documents;
 
 const DEFAULT_TOP_N: usize = 6;
 const MAX_TOP_N: usize = 12;
@@ -63,7 +63,7 @@ impl Tool for SemanticSearchCaseDocs {
         let endpoint = ctx.settings.embedding_endpoint.as_deref().unwrap_or("");
         let model = ctx.settings.embedding_model.as_deref().unwrap_or("");
 
-        let docs = list_documents_by_case(ctx.pool, case_id).await?;
+        let docs = analysis_documents(ctx.pool, case_id).await?;
         // embed 报错透传(坑#8):网络/额度问题让 LLM 看到真错,自行回退关键词工具。
         let hits = crate::embedding::index::semantic_search(
             case_id, &docs, query, top_n, endpoint, model, key,

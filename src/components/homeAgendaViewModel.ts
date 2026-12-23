@@ -169,7 +169,7 @@ export function dedupeAgendaEvents<T extends HomeAgendaEvent>(events: T[]): T[] 
       output.push(event);
       continue;
     }
-    const key = [event.kind, event.caseId, event.date, event.type].join("\u0000");
+    const key = [event.kind, event.caseId, event.date, event.type,event.note??""].join("\u0000");
     if (event.id) {
       if (identifiedDeadlineIndexById.has(event.id)) continue;
       const legacyIndex = legacyDeadlineIndexByKey.get(key);
@@ -186,7 +186,7 @@ export function dedupeAgendaEvents<T extends HomeAgendaEvent>(events: T[]): T[] 
       continue;
     }
     if (identifiedDeadlineIndexByKey.has(key)) continue;
-    if (legacyDeadlineIndexByKey.has(key)) continue;
+    // 旧数据缺少期限 ID。同案同日同名仍可能对应不同当事人，不折叠两条旧记录。
     legacyDeadlineIndexByKey.set(key, output.length);
     output.push(event);
   }

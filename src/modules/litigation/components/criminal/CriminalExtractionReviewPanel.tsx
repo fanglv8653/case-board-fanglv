@@ -113,7 +113,7 @@ export function CriminalExtractionReviewPanel({
             )}
           </div>
           <p className="mt-1 max-w-3xl text-xs leading-5 text-muted-foreground">
-            优先复用已提取正文，缺少缓存时才可能重新 OCR。识别结果只生成候选，不会自动覆盖刑事画像；请逐字段核对后确认。
+            仅处理已允许识别且未忽略的材料。有效缓存仅重抽字段，其余可能调用 OCR。识别结果只生成候选，不会自动覆盖刑事画像；请逐字段核对后确认。
           </p>
         </div>
         <Button

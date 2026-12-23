@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::{opt_bool, opt_u32, require_str, Tool, ToolContext, ToolError, ToolResult};
-use crate::db::documents::{list_documents_by_case, Document};
+use crate::db::documents::{analysis_documents, Document};
 
 const READ_DEFAULT_CHARS: usize = 8_000;
 const READ_MAX_CHARS: usize = 30_000;
@@ -70,7 +70,7 @@ impl Tool for ListCaseDocs {
 
     async fn execute(&self, _args: &Value, ctx: &ToolContext<'_>) -> Result<ToolResult, ToolError> {
         let case_id = ctx.case_id.ok_or(ToolError::NoCaseBound)?;
-        let docs = list_documents_by_case(ctx.pool, case_id).await?;
+        let docs = analysis_documents(ctx.pool, case_id).await?;
         let arr: Vec<Value> = docs
             .iter()
             .map(|d| {
@@ -125,7 +125,7 @@ impl Tool for ReadCaseDoc {
             .map(|n| (n as usize).min(READ_MAX_CHARS))
             .unwrap_or(READ_DEFAULT_CHARS);
 
-        let docs = list_documents_by_case(ctx.pool, case_id).await?;
+        let docs = analysis_documents(ctx.pool, case_id).await?;
         let doc = resolve_doc(docs, doc_id)?;
         let txt_path = doc.extracted_text_path.as_deref().ok_or_else(|| {
             ToolError::Runtime(format!(
@@ -187,7 +187,7 @@ impl Tool for FindInDocument {
         let case_sensitive = opt_bool(args, "case_sensitive").unwrap_or(false);
         let max_hits = opt_u32(args, "max_hits").unwrap_or(FIND_DEFAULT_MAX_HITS as u32) as usize;
 
-        let docs = list_documents_by_case(ctx.pool, case_id).await?;
+        let docs = analysis_documents(ctx.pool, case_id).await?;
         let doc = resolve_doc(docs, doc_id)?;
         let txt_path = doc.extracted_text_path.as_deref().ok_or_else(|| {
             ToolError::Runtime(format!(

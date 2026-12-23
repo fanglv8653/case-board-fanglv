@@ -166,8 +166,23 @@ pub async fn run_assessment(
     case_id: &str,
     llm_config: &LlmConfig,
     raw_files: &[String],
+    revision: i64,
 ) -> AssessmentReport {
     let start = std::time::Instant::now();
+    let snapshot = match crate::db::personal_review::execution_snapshot(pool, case_id).await {
+        Ok(s) => s,
+        Err(e) => return error_report(case_id, &e, start),
+    };
+    if let Err(e) = snapshot.check(1) {
+        return error_report(case_id, &e, start);
+    }
+    let confirmed = match crate::db::personal_review::scope(pool, case_id).await {
+        Ok((v, s)) if v == snapshot.revision && v == revision => s,
+        _ => {
+            let e = String::from("案件代理范围已变化，请重新核对");
+            return error_report(case_id, &e, start);
+        }
+    };
 
     let raw_dir = match raw_dir_for_case(case_id) {
         Ok(p) => p,
@@ -207,7 +222,7 @@ pub async fn run_assessment(
 
     // Phase 2:按执行立场包 system prompt(债务人模式前置防御总纲)
     let stance = super::orchestrator::exec_stance_for_case(pool, case_id).await;
-    let system = stance.wrap_system(SYSTEM_PROMPT);
+    let system = stance.wrap_system(SYSTEM_PROMPT).to_string() + &confirmed.instruction();
 
     // 调 DeepSeek
     let raw = match super::call_llm(
@@ -240,7 +255,11 @@ pub async fn run_assessment(
     };
 
     // 落盘
-    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let ts = format!(
+        "{}_{}",
+        chrono::Local::now().format("%Y%m%d_%H%M%S"),
+        uuid::Uuid::new_v4()
+    );
     let reports_dir = match reports_dir_for_case(case_id) {
         Ok(p) => p,
         Err(e) => return error_report(case_id, &e, start),
@@ -271,16 +290,11 @@ pub async fn run_assessment(
 
     // 写 cases.risk_assessment_path + at
     let now = chrono::Utc::now().to_rfc3339();
-    if let Err(e) = sqlx::query(
-        "UPDATE cases SET risk_assessment_path = ?, risk_assessment_at = ? WHERE id = ?",
-    )
-    .bind(&report_path_str)
-    .bind(&now)
-    .bind(case_id)
-    .execute(pool)
-    .await
+    if let Err(e) = snapshot
+        .save(pool, case_id, 1, &report_path_str, &now)
+        .await
     {
-        crate::dlog!("[risk] 写 cases 失败:{}", e);
+        return error_report(case_id, &e, start);
     }
 
     AssessmentReport {

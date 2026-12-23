@@ -17,6 +17,7 @@ pub struct SearchHit {
     pub snippet: String,
     /// 该页命中次数。
     pub count: usize,
+    pub mode: &'static str,
 }
 
 /// 摘要左右各取的字符数。
@@ -52,50 +53,97 @@ fn split_pages(text: &str) -> Vec<(Option<i64>, String)> {
     vec![(None, text.to_string())]
 }
 
-/// 取一段含关键词的摘要(unicode 安全,按 char 取窗口)。`lower_content`/`lower_q` 已小写。
-fn make_snippet(content: &str, lower_content: &str, lower_q: &str) -> String {
-    let Some(byte_pos) = lower_content.find(lower_q) else {
-        return content.chars().take(SNIPPET_HALF * 2).collect();
-    };
-    // byte_pos → char 索引
-    let char_pos = lower_content[..byte_pos].chars().count();
-    let q_chars = lower_q.chars().count();
-    let chars: Vec<char> = content.chars().collect();
-    let start = char_pos.saturating_sub(SNIPPET_HALF);
-    let end = (char_pos + q_chars + SNIPPET_HALF).min(chars.len());
-    let mut s: String = chars[start..end].iter().collect();
-    s = s.replace('\n', " ").trim().to_string();
-    if start > 0 {
-        s = format!("…{}", s);
+// 仅忽略相邻汉字间的空白，不拼接被空白隔开的数字、拉丁字母或不同页。
+fn pattern(term: &str) -> Option<regex::Regex> {
+    let mut expr = String::from("(?i)");
+    let mut last_han = false;
+    for c in term.chars() {
+        let han = matches!(c,'㐀'..='鿿'|'𠀀'..='𲎯');
+        if han && last_han {
+            expr.push_str(r"\s*");
+        }
+        expr.push_str(&regex::escape(&c.to_string()));
+        last_han = han;
     }
-    if end < chars.len() {
-        s.push('…');
-    }
-    s
+    regex::Regex::new(&expr).ok()
 }
 
-/// 在文本里按页搜索关键词(大小写不敏感、子串匹配)。返回最多 `max_pages` 条命中页。
 pub fn search_pages(text: &str, query: &str, max_pages: usize) -> Vec<SearchHit> {
-    let q = query.trim();
-    if q.is_empty() {
+    if query.trim().is_empty() || max_pages == 0 {
         return vec![];
     }
-    let lower_q = q.to_lowercase();
-    let mut hits = Vec::new();
+    let terms: Vec<_> = query.split_whitespace().collect();
+    let Some(patterns) = terms
+        .iter()
+        .map(|term| pattern(term))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return vec![];
+    };
+    let mut hits = vec![];
     for (page, content) in split_pages(text) {
-        let lower_content = content.to_lowercase();
-        let count = lower_content.matches(&lower_q).count();
-        if count == 0 {
+        // 无分页的整篇文本无法证明多个词同页。
+        if page.is_none() && terms.len() > 1 {
             continue;
         }
+        let Some(first) = patterns[0].find(&content) else {
+            continue;
+        };
+        if !patterns.iter().skip(1).all(|p| p.is_match(&content)) {
+            continue;
+        }
+        let before = content[..first.start()]
+            .chars()
+            .rev()
+            .take(SNIPPET_HALF)
+            .collect::<Vec<_>>();
+        let after = content[first.end()..].chars().take(SNIPPET_HALF);
+        let snippet = before
+            .into_iter()
+            .rev()
+            .chain(first.as_str().chars())
+            .chain(after)
+            .collect::<String>();
+        let (mode, count) = if terms.len() > 1 {
+            ("同页多词", 1)
+        } else {
+            let mode = if patterns[0]
+                .find_iter(&content)
+                .any(|m| m.as_str().chars().any(char::is_whitespace))
+            {
+                "含断行或空格"
+            } else {
+                "连续命中"
+            };
+            (mode, patterns[0].find_iter(&content).count())
+        };
         hits.push(SearchHit {
             page,
-            snippet: make_snippet(&content, &lower_content, &lower_q),
+            snippet,
             count,
+            mode,
         });
-        if hits.len() >= max_pages {
+        if hits.len() == max_pages {
             break;
         }
     }
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn same_page_only() {
+        let s = "--- 第 3 页 ---\n借\n款凭证 A1\n--- 第 8 页 ---\n借款 B2";
+        let hits = search_pages(s, "借款 a1", 50);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page, Some(3));
+        assert!(hits[0].snippet.contains("借\n款"));
+        assert!(search_pages(s, "A1 B2", 50).is_empty());
+        assert!(search_pages("12 34", "1234", 1).is_empty());
+        assert_eq!(search_pages("借 款", "借款", 2)[0].page, None);
+        assert!(search_pages("借款 A1", "借款 A1", 2).is_empty());
+        assert_eq!(search_pages("a\u{000c}a A", "a", 2)[1].count, 2);
+    }
 }

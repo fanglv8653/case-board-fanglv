@@ -270,7 +270,12 @@ pub async fn case_chat_impl(
     };
 
     // ── 3. 读最近聊天历史(最近 6 对 = 12 条) ────────────────────────
-    let history_rows = list_chat_messages(pool, &input.case_id, Some(12))
+    let (revision, confirmed_scope) =
+        crate::db::personal_review::scope(pool, &input.case_id).await?;
+    let history_rows:Vec<ChatMessage> = sqlx::query_as("SELECT * FROM (SELECT m.* FROM chat_messages m
+        LEFT JOIN case_review_history r ON r.message_id=m.id
+        WHERE m.case_id=? AND COALESCE(r.revision,0)=? ORDER BY m.created_at DESC LIMIT 12) ORDER BY created_at")
+        .bind(&input.case_id).bind(revision).fetch_all(pool)
         .await
         .map_err(|e| format!("读取聊天历史失败: {}", e))?;
     let history = clip_history_for_replay(&history_rows, 4000);
@@ -391,11 +396,17 @@ pub async fn case_chat_impl(
         .await
         .map_err(|e| format!("读案件失败: {}", e))?
         .ok_or_else(|| "案件不存在".to_string())?;
-    let docs = crate::db::documents::list_documents_by_case(pool, &input.case_id)
+    let docs = crate::db::documents::analysis_documents(pool, &input.case_id)
         .await
         .map_err(|e| format!("读文档失败: {}", e))?;
     let attached_ids: Vec<String> = attached_doc_ids_clone.clone().unwrap_or_default();
     // based_on:本轮喂进上下文的「材料文档」id(写 chat_messages.based_on);原由 build_context 返回
+    if attached_ids
+        .iter()
+        .any(|id| !docs.iter().any(|d| &d.id == id))
+    {
+        return Err("所选材料未获识别授权或已失效，请重新选择".into());
+    }
     let based_on_doc_ids = crate::chat::constitution::material_doc_ids(&docs, &attached_ids);
     let legal_skill_domain = if matches!(
         effective_task_type.as_str(),
@@ -421,13 +432,9 @@ pub async fn case_chat_impl(
         .await
         .map_err(|error| error.to_string())?
     };
-    crate::chat::legal_skills::audit_run(
-        pool,
-        &input.message_id,
-        selected_legal_skill.as_ref(),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    crate::chat::legal_skills::audit_run(pool, &input.message_id, selected_legal_skill.as_ref())
+        .await
+        .map_err(|error| error.to_string())?;
 
     let mut constitution_prompt = active_scene_plan.apply_system_prompt(build_system_prompt(
         &case,
@@ -448,6 +455,14 @@ pub async fn case_chat_impl(
         constitution_prompt.push_str(memory_prompt);
     }
     let local_kb = LocalKb::auto_detect(&settings);
+    if crate::db::personal_review::scope(pool, &input.case_id)
+        .await?
+        .0
+        != revision
+    {
+        return Err("代理范围已变化，请重新提问".into());
+    }
+    constitution_prompt.push_str(&confirmed_scope.instruction());
     let ctx = ToolContext {
         pool,
         settings: &settings,
@@ -517,6 +532,13 @@ pub async fn case_chat_impl(
                     &final_tool_calls,
                     latency_ms,
                 );
+            }
+            if crate::db::personal_review::scope(pool, &input.case_id)
+                .await?
+                .0
+                != revision
+            {
+                return Err("代理范围已变化，未采用本次回答".into());
             }
             let assistant_id = input.message_id.clone();
             // V0.2 D6.5 · 入 chat_messages.content 用 cleaned(剥掉 <CITATIONS> 块);

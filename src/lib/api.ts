@@ -573,6 +573,10 @@ export function getCaseArchivePreflight(caseId: string): Promise<CaseArchivePref
   return invoke<CaseArchivePreflight>("get_case_archive_preflight", { caseId });
 }
 
+export function closeAndArchiveCase(input: CaseLifecycleInput): Promise<Case> {
+  return invoke<Case>("close_archive", { input });
+}
+
 export function closeCase(input: CaseLifecycleInput): Promise<Case> {
   return invoke<Case>("close_case", { input });
 }
@@ -2751,6 +2755,7 @@ export function reviewContractDocx(
   transactionStage: string,
   negotiability: string,
   attachmentNote: string,
+  jobId?: string,
 ): Promise<ContractReviewResponse> {
   return invoke<ContractReviewResponse>("review_contract_docx", {
     docxPath,
@@ -2761,6 +2766,7 @@ export function reviewContractDocx(
     transactionStage,
     negotiability,
     attachmentNote,
+    jobId,
   });
 }
 

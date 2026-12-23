@@ -102,6 +102,8 @@ pub mod lawyer_profiles;
 pub mod material_queue;
 pub mod metrics;
 pub mod payments;
+pub mod hearings;
+pub mod personal_review;
 pub mod seed;
 pub mod todo_feishu_sync;
 pub mod todos;

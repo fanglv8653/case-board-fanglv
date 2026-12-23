@@ -36,8 +36,9 @@ test("all user material entrances route to decisions or remain pending confirmat
   const lib = read("src-tauri/src/lib.rs");
   const bundle = read("src-tauri/src/case_bundle/mod.rs");
   assert.match(pipeline, /enqueue_decided_documents_and_run/);
-  assert.equal(pipeline.includes("extract_cached_text("), false);
-  assert.match(pipeline, /trigger_reextract[\s\S]*save_decisions/);
+  assert.match(pipeline, /if cache_only[\s\S]*extract_cached_text\(/);
+  assert.match(pipeline, /recognition_allowed/);
+  assert.ok(!pipeline.slice(pipeline.indexOf("pub async fn trigger_reextract("),pipeline.indexOf("async fn process_one_doc(")).includes("save_decisions("));
   assert.match(lib, /ingest_court_sms[\s\S]*新增待确认/);
   assert.equal(
     bundle.slice(bundle.indexOf("pub async fn merge_case_bundle"), bundle.indexOf("pub async fn merge_into")).includes("spawn_extraction"),

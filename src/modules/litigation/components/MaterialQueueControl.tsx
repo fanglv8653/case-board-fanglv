@@ -10,6 +10,7 @@ import {
 } from "@/lib/api";
 import type { MaterialBatchDetail, MaterialProcessingItem } from "@/lib/types";
 
+const batchStatus:Record<string,string>={queued:"排队中",running:"进行中",completed:"已完成",paused:"已暂停",cancelled:"已取消",failed:"失败",completed_with_errors:"部分失败"};
 export function MaterialQueueControl({ caseId }: { caseId: string }) {
   const [detail, setDetail] = useState<MaterialBatchDetail | null>(null);
   const [busy, setBusy] = useState(false);
@@ -31,6 +32,9 @@ export function MaterialQueueControl({ caseId }: { caseId: string }) {
 
   useEffect(() => {
     void reload();
+    const update=()=>void reload();
+    window.addEventListener("caseboard:queue-updated",update);
+    return ()=>window.removeEventListener("caseboard:queue-updated",update);
   }, [reload]);
   useEffect(() => {
     if (!detail || !["queued", "running"].includes(detail.batch.status)) return;
@@ -77,8 +81,11 @@ export function MaterialQueueControl({ caseId }: { caseId: string }) {
         <div>
           <strong className="text-sm">材料识别队列</strong>
           <span className="ml-2 text-xs text-slate-500">
-            {detail.batch.status} · 待处理 {counts.queued ?? 0} · 处理中 {counts.running ?? 0} ·
-            成功 {counts.completed ?? 0} · 失败 {counts.failed ?? 0}
+            {batchStatus[detail.batch.status]??detail.batch.status} · 待处理 {counts.queued ?? 0} · 处理中 {counts.running ?? 0} ·
+            完成字段识别 {detail.items.filter(i=>i.status==="completed"&&!i.skippedExecution).length} · 失败 {counts.failed ?? 0}
+            <br/>成功复用缓存 {detail.items.filter(i=>i.textOnlyRetry && i.status==="completed"&&!i.skippedExecution).length} 份 ·
+            OCR 成功 {detail.items.filter(i=>i.ocrSucceeded).length} 份 ·
+            跳过或仅归档 {detail.items.filter(i=>i.status==="completed"&&i.skippedExecution).length} 份
           </span>
         </div>
         <div className="flex gap-2">

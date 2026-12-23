@@ -22,6 +22,7 @@ import {
   calculateDivorceFee,
   calculatePreservationFee,
   calculatePropertyFee,
+  propertyFeeToCent,
   formatFeeYuan,
 } from "../lib/litigationFee";
 
@@ -66,10 +67,10 @@ function PropertyPanel() {
 
   const result = useMemo(() => {
     const n = parseFloat(amountStr);
-    if (isNaN(n) || n < 0) return null;
+    if (!Number.isFinite(n) || n < 0 || n > 1e8) return null;
     const base = calculatePropertyFee(n);
     const pres = withPreservation ? calculatePreservationFee(n) : null;
-    return { base, pres, total: base + (pres ?? 0) };
+    return { base, pres, exact: propertyFeeToCent(n) };
   }, [amountStr, withPreservation]);
 
   return (
@@ -85,7 +86,10 @@ function PropertyPanel() {
       />
 
       {result ? (
-        <ResultDisplay base={result.base} pres={result.pres} subLabel="案件受理费" />
+        <>
+          <ResultDisplay base={result.base} pres={result.pres} subLabel="案件受理费（整元估算）" />
+          <p className="text-xs text-muted-foreground">受理费分段累计 {result.exact.toFixed(2)} 元，整元估算 {result.base} 元。以法院核定为准。</p>
+        </>
       ) : (
         <Placeholder>输入争议标的额,实时计算诉讼费</Placeholder>
       )}
@@ -227,7 +231,7 @@ function AmountInput({
         type="number"
         inputMode="decimal"
         min={0}
-        step={0.1}
+        step="0.000001"
         placeholder={placeholder}
         value={value}
         onChange={(e) => onChange(e.target.value)}

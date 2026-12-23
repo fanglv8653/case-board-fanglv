@@ -62,7 +62,6 @@ import type {
 import { cn } from "@/lib/utils";
 import {
   formatRecognitionFailure,
-  formatRecognitionFailureList,
 } from "@/lib/caseIdentity";
 import { buildSentencingPrefill, type SentencingPrefill } from "@/modules/tools/sentencing/prefill";
 import { buildCriminalCaseIdentity } from "@/lib/criminalCaseIdentity";
@@ -331,15 +330,15 @@ export function CriminalCasePanel({
   }, [caseId, isCriminal]);
 
   const recognizeMaterials = async () => {
+    if (!window.confirm("仅重新处理已允许识别且未忽略的材料。无有效缓存时可能调用 OCR 和模型并产生费用，继续吗？")) return;
     setRecognizingMaterials(true);
     try {
       const report = await reextractCriminalCaseMaterials(caseId);
-      const warning = report.failed_count > 0
-        ? `，失败 ${report.failed_count} 项${report.errors.length ? `：${formatRecognitionFailureList(report.errors)}` : ""}`
-        : "";
+      window.dispatchEvent(new Event("caseboard:queue-updated"));
       toast(
-        `材料识别已启动：复用正文 ${report.cached_count} 份，安排 OCR ${report.scheduled_ocr_count} 份${warning}`,
-        report.failed_count > 0 ? "error" : "success",
+        "已排队，仅读取缓存 " + report.queued_text_count + " 份，需读取原件 " + report.queued_source_count +
+        " 份（可能调用 OCR），跳过 " + report.skipped_count + " 份。完成情况请查看材料队列。",
+        "info",
       );
       await reload();
     } catch (e) {

@@ -63,16 +63,16 @@ export function asWorkspaceError(cause: unknown): WorkspaceError {
   return { code: "UNKNOWN", message: raw, retryable: false };
 }
 
-export async function loadCriminalWorkspace(caseId: string): Promise<WorkspaceBundle> {
+export async function loadCriminalWorkspace(caseId: string,readingOnly=false): Promise<WorkspaceBundle> {
   const [summary, review_notes, evidence_items, issues, findings, draftRows, capabilities, analysis_runs, issue_evidence_links] = await Promise.all([
     invoke<CriminalWorkspaceSummary>("get_criminal_defense_workspace", { caseId }),
     invoke<CriminalReviewNote[]>("list_criminal_review_notes", { caseId, documentId: null, reviewStatus: null }),
     invoke<CriminalEvidenceItem[]>("list_criminal_evidence_items", { caseId }),
     invoke<CriminalIssue[]>("list_criminal_issues", { caseId }),
-    invoke<CriminalAnalysisFinding[]>("list_criminal_analysis_findings", { caseId, runId: null }),
-    invoke<CriminalDraftDocument[]>("list_criminal_drafts", { caseId }),
-    invoke<CriminalAnalysisCapabilities>("get_criminal_analysis_capabilities", { caseId }).catch(() => MANUAL_CAPABILITIES),
-    invoke<CriminalAnalysisRun[]>("list_criminal_analysis_runs", { caseId }),
+    readingOnly?[]:invoke<CriminalAnalysisFinding[]>("list_criminal_analysis_findings", { caseId, runId: null }),
+    readingOnly?[]:invoke<CriminalDraftDocument[]>("list_criminal_drafts", { caseId }),
+    readingOnly?MANUAL_CAPABILITIES:invoke<CriminalAnalysisCapabilities>("get_criminal_analysis_capabilities", { caseId }).catch(() => MANUAL_CAPABILITIES),
+    readingOnly?[]:invoke<CriminalAnalysisRun[]>("list_criminal_analysis_runs", { caseId }),
     invoke<CriminalIssueEvidenceLink[]>("list_criminal_issue_evidence_links", { caseId, issueId: null }),
   ]);
   const drafts = await Promise.all(draftRows.map(async (draft) => {

@@ -981,17 +981,35 @@ async fn retire_empty_wal_pair_windows(database_path: &Path) -> Result<(), DbErr
             "empty_wal_journal_mode_delete_failed",
         ));
     }
-    let locking_mode: String = sqlx::query_scalar("PRAGMA locking_mode=NORMAL")
-        .fetch_one(&pool)
+    // Keep the last connection checked out until its SQLite worker has shut
+    // down. Returning it to the pool can race the final Windows file checks.
+    let mut connection = pool
+        .acquire()
         .await
         .map_err(|_| sidecar_recovery_error("empty_wal_retirement_failed"))?;
+    let locking_mode: String = sqlx::query_scalar("PRAGMA locking_mode=NORMAL")
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|_| sidecar_recovery_error("empty_wal_retirement_failed"))?;
+    connection
+        .close()
+        .await
+        .map_err(|_| sidecar_recovery_error("empty_wal_retirement_failed"))?;
+    pool.close().await;
     if !locking_mode.eq_ignore_ascii_case("normal") {
-        pool.close().await;
         return Err(sidecar_recovery_error(
             "empty_wal_locking_mode_normal_failed",
         ));
     }
-    pool.close().await;
+    // After this specific WAL -> DELETE transition Windows may still expose
+    // SQLite's rollback journal briefly. Never remove it or skip preflight.
+    // The existing checks reject persistent journals and unreadable files.
+    for _ in 0..10 {
+        if !matches!(journal_path.try_exists(), Ok(true)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     ensure_no_wal_sidecars(database_path)
 }
 

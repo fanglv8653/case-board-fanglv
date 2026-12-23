@@ -40,13 +40,27 @@ pub async fn run_deep_dive(
     llm_config: &LlmConfig,
 ) -> DeepDiveReport {
     let start = std::time::Instant::now();
+    let snapshot = match crate::db::personal_review::execution_snapshot(pool, case_id).await {
+        Ok(s) => s,
+        Err(e) => return error_report(case_id, &e, start, 0, 0, 0),
+    };
+    if let Err(e) = snapshot.check(2) {
+        return error_report(case_id, &e, start, 0, 0, 0);
+    }
+    let confirmed = match crate::db::personal_review::scope(pool, case_id).await {
+        Ok((v, s)) if v == snapshot.revision => s,
+        _ => {
+            let e = String::from("案件代理范围已变化，请重新核对");
+            return error_report(case_id, &e, start, 0, 0, 0);
+        }
+    };
 
     // 1. 读最新 dig_hints.json
     let hints_dir = match reports_dir_for_case(case_id) {
         Ok(p) => p,
         Err(e) => return error_report(case_id, &e, start, 0, 0, 0),
     };
-    let hints = match load_latest_hints(&hints_dir) {
+    let hints = match load_risk_hints(&hints_dir, snapshot.risk.as_deref().unwrap_or_default()) {
         Ok(h) => h,
         Err(e) => return error_report(case_id, &e, start, 0, 0, 0),
     };
@@ -81,6 +95,21 @@ pub async fn run_deep_dive(
     let hints_used = hints.len();
 
     for hint in &hints {
+        if crate::db::personal_review::execution_snapshot(pool, case_id)
+            .await
+            .as_ref()
+            .ok()
+            != Some(&snapshot)
+        {
+            return error_report(
+                case_id,
+                "代理范围或前置报告已变化，已停止深挖",
+                start,
+                0,
+                0,
+                0,
+            );
+        }
         crate::dlog!(
             "[deepdive] case={} hint kind={} target={}",
             case_id,
@@ -175,7 +204,7 @@ pub async fn run_deep_dive(
 
     // 5. 调 DeepSeek 出深查报告(Phase 2:按执行立场包 system prompt)
     let stance = super::orchestrator::exec_stance_for_case(pool, case_id).await;
-    let system = stance.wrap_system(SYSTEM_PROMPT_DEEPDIVE);
+    let system = stance.wrap_system(SYSTEM_PROMPT_DEEPDIVE).to_string() + &confirmed.instruction();
     let raw = match super::call_llm(
         llm_config,
         &system,
@@ -203,7 +232,11 @@ pub async fn run_deep_dive(
     };
 
     // 6. 报告 MD 落盘(剥 markdown fence 防御:model 偶尔把整篇报告裹进 ```markdown ... ```,B12 统一)
-    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let ts = format!(
+        "{}_{}",
+        chrono::Local::now().format("%Y%m%d_%H%M%S"),
+        uuid::Uuid::new_v4()
+    );
     let report_path = hints_dir.join(format!("deepdive_{}.md", ts));
     let content = super::strip_md_fence(&raw);
     if let Err(e) = std::fs::write(&report_path, &content) {
@@ -220,15 +253,11 @@ pub async fn run_deep_dive(
 
     // 7. 写 cases.deep_dive_report_path
     let now = chrono::Utc::now().to_rfc3339();
-    if let Err(e) =
-        sqlx::query("UPDATE cases SET deep_dive_report_path = ?, deep_dive_at = ? WHERE id = ?")
-            .bind(&report_path_str)
-            .bind(&now)
-            .bind(case_id)
-            .execute(pool)
-            .await
+    if let Err(e) = snapshot
+        .save(pool, case_id, 2, &report_path_str, &now)
+        .await
     {
-        crate::dlog!("[deepdive] 写 cases 失败:{}", e);
+        return error_report(case_id, &e, start, 0, 0, 0);
     }
 
     DeepDiveReport {
@@ -463,27 +492,14 @@ fn deep_raw_dir_for_case(case_id: &str) -> Result<PathBuf, String> {
         .join("yuandian_deepdive"))
 }
 
-/// 找 reports/ 目录下最新的 dig_hints_*.json 加载
-fn load_latest_hints(reports_dir: &std::path::Path) -> Result<Vec<DigHint>, String> {
-    if !reports_dir.exists() {
-        return Err("还没生成过 P1 风险报告(没找到 dig_hints)".into());
-    }
-    let entries = std::fs::read_dir(reports_dir).map_err(|e| format!("读 reports/ 失败:{}", e))?;
-    let mut latest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("dig_hints_") || !name.ends_with(".json") {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            if let Ok(mtime) = meta.modified() {
-                if latest.as_ref().is_none_or(|(t, _)| mtime > *t) {
-                    latest = Some((mtime, entry.path()));
-                }
-            }
-        }
-    }
-    let (_, path) = latest.ok_or_else(|| "reports/ 没找到 dig_hints 文件".to_string())?;
+/// 仅使用与当前风险报告一同生成的建议，不能按修改时间跨报告选择。
+fn load_risk_hints(reports_dir: &std::path::Path, risk: &str) -> Result<Vec<DigHint>, String> {
+    let stem = std::path::Path::new(risk)
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .and_then(|v| v.strip_prefix("risk_"))
+        .ok_or("无法定位本次风险报告的深挖建议")?;
+    let path = reports_dir.join(format!("dig_hints_{stem}.json"));
     let text =
         std::fs::read_to_string(&path).map_err(|e| format!("读 {} 失败:{}", path.display(), e))?;
     serde_json::from_str::<Vec<DigHint>>(&text)

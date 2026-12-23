@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
@@ -41,6 +41,7 @@ import {
   closeCase,
   deleteCase,
   getCaseArchivePreflight,
+  closeAndArchiveCase,
   getCaseWithDocs,
   getSettings,
   globalExtractCase,
@@ -671,23 +672,25 @@ function App() {
   );
 
   const applyCaseLifecycle = useCallback(
-    async (caseId: string, action: "close" | "reopen" | "archive" | "restore") => {
+    async (caseId: string, action: "close_archive" | "close" | "reopen" | "archive" | "restore") => {
       const target = cases.find((caseData) => caseData.id === caseId);
       if (!target) return;
       const labels = {
         close: "标记办结",
+        close_archive: "办结并归档",
         reopen: "恢复在办",
         archive: "归档案件",
         restore: "从归档恢复",
       } as const;
-      if (action === "archive") {
-        const preflight = await getCaseArchivePreflight(caseId);
+      if (action === "archive" || action === "close_archive") {
+        const preflight = await getCaseArchivePreflight(caseId).catch(() => null);
+        if (!preflight) { toast("无法核对未办待办，已停止归档","error"); return; }
         const todoWarning = preflight.open_todo_count > 0
           ? `\n\n本案还有 ${preflight.open_todo_count} 项未完成待办。继续归档后，这些待办仍会保留，但不再进入默认在办提醒。`
           : "";
         const ok = await confirmDialog(
-          `确认归档「${getCaseDisplayName(target)}」？归档不会删除材料、收费、待办、进展、联系人、飞书绑定或本地文件夹。${todoWarning}`,
-          { okLabel: "确认归档" },
+          `确认${labels[action]}「${getCaseDisplayName(target)}」？归档不会删除材料、收费、待办、进展、联系人、飞书绑定或本地文件夹。${todoWarning}`,
+          { okLabel: labels[action] },
         );
         if (!ok) return;
       } else {
@@ -696,13 +699,15 @@ function App() {
         });
         if (!ok) return;
       }
-      const occurredOn = window.prompt(`${labels[action]}日期（YYYY-MM-DD）`, new Date().toISOString().slice(0, 10));
+      const now = new Date();
+      const localDay = [now.getFullYear(),String(now.getMonth()+1).padStart(2,"0"),String(now.getDate()).padStart(2,"0")].join("-");
+      const occurredOn = window.prompt(`${labels[action]}日期（YYYY-MM-DD）`, localDay);
       if (occurredOn === null) return;
       const note = window.prompt(`${labels[action]}备注（可留空）`, "");
       if (note === null) return;
       try {
         const input = { case_id: caseId, occurred_on: occurredOn, note };
-        const updated = action === "close"
+        const updated = action === "close_archive" ? await closeAndArchiveCase(input) : action === "close"
           ? await closeCase(input)
           : action === "reopen"
             ? await reopenCase(input)
@@ -784,8 +789,8 @@ function App() {
     const reportToastId = toast("正在生成案件报告(~ 10-30 秒)…", "info", 0);
     try {
       const r = await globalExtractCase(selectedCase.id);
-      if (r.error) {
-        setError(`报告生成失败:${r.error}`);
+      if (!r.table_ok) {
+        toast(r.error || "本次未更新案件资料", "info");
         return;
       }
       // 刷新案件拿新 case_report_path
@@ -794,9 +799,13 @@ function App() {
       setDocuments(fresh.documents);
       // 顺便更新 cases 列表里的对应项
       setCases((prev) => prev.map((c) => (c.id === fresh.case.id ? fresh.case : c)));
+      if (!r.report_ok || r.error) {
+        toast(r.error || "画像已更新，但报告未生成", "info");
+        if (!r.report_ok) return;
+      }
       if (fresh.case.case_report_path) {
         setReportModalCase(fresh.case);
-        toast(`报告生成完成 · ${(r.elapsed_ms / 1000).toFixed(1)} 秒`, "success");
+        if (!r.error) toast(`报告生成完成 · ${(r.elapsed_ms / 1000).toFixed(1)} 秒`, "success");
       } else {
         setError("报告生成完成,但未找到报告文件");
       }
@@ -957,8 +966,10 @@ function App() {
   // ========================================================================
 
   // 诉讼/刑事模块内部子路由:首页 (HomeView) ↔ 案件详情 (CaseView)
-  const { civil: civilCases, criminal: criminalCases } =
-    splitCasesByDomain(cases);
+  const { civil: civilCases, criminal: criminalCases } = useMemo(
+    () => splitCasesByDomain(cases),
+    [cases],
+  );
 
   const openCaseFromHome = async (caseId: string, from: HomeViewMode) => {
     const targetCase = cases.find((c) => c.id === caseId);
@@ -1041,6 +1052,7 @@ function App() {
         onImport={handleImport}
         onDeleteCase={handleDeleteCaseById}
         onDeleteCases={handleDeleteCases}
+        onCloseArchive={(caseId) => void applyCaseLifecycle(caseId, "close_archive")}
         onRestoreCase={(caseId) => void applyCaseLifecycle(caseId, "restore")}
         onImportFolder={handleCalendarImport}
         networkStatus={networkStatus}
@@ -1076,7 +1088,8 @@ function App() {
           onImport={handleImport}
           onDeleteCase={handleDeleteCaseById}
           onDeleteCases={handleDeleteCases}
-          onRestoreCase={(caseId) => void applyCaseLifecycle(caseId, "restore")}
+          onCloseArchive={(caseId) => void applyCaseLifecycle(caseId, "close_archive")}
+        onRestoreCase={(caseId) => void applyCaseLifecycle(caseId, "restore")}
           onImportFolder={handleCalendarImport}
           networkStatus={networkStatus}
           configWarnings={homeStatusWarnings}
@@ -1144,7 +1157,8 @@ function App() {
           onImport={handleImport}
           onDeleteCase={handleDeleteCaseById}
           onDeleteCases={handleDeleteCases}
-          onRestoreCase={(caseId) => void applyCaseLifecycle(caseId, "restore")}
+          onCloseArchive={(caseId) => void applyCaseLifecycle(caseId, "close_archive")}
+        onRestoreCase={(caseId) => void applyCaseLifecycle(caseId, "restore")}
           onImportFolder={handleCalendarImport}
           networkStatus={networkStatus}
           configWarnings={homeStatusWarnings}

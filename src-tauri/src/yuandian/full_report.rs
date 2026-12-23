@@ -110,18 +110,22 @@ pub async fn run_full_report(
         error: Some(msg),
     };
 
-    // 1) 读 cases 拿两份前置报告的路径
-    let row: (Option<String>, Option<String>) = match sqlx::query_as(
-        "SELECT risk_assessment_path, deep_dive_report_path FROM cases WHERE id = ?",
-    )
-    .bind(case_id)
-    .fetch_one(pool)
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return err(format!("查 cases 失败:{}", e)),
+    let snapshot = match crate::db::personal_review::execution_snapshot(pool, case_id).await {
+        Ok(s) => s,
+        Err(e) => return err(e),
+    };
+    if let Err(e) = snapshot.check(3) {
+        return err(e);
+    }
+    let confirmed = match crate::db::personal_review::scope(pool, case_id).await {
+        Ok((v, s)) if v == snapshot.revision => s,
+        _ => {
+            let e = String::from("案件代理范围已变化，请重新核对");
+            return err(e);
+        }
     };
 
+    let row = (snapshot.risk.clone(), snapshot.deep.clone());
     let risk_path = match row.0 {
         Some(p) if !p.is_empty() => p,
         _ => return err("尚未生成风险报告(请先点「查被执行人」)".into()),
@@ -150,7 +154,7 @@ pub async fn run_full_report(
 
     // 3) 调 LLM(纯 MD 输出,不要 JSON 格式约束;Phase 2:按执行立场包 system prompt)
     let stance = super::orchestrator::exec_stance_for_case(pool, case_id).await;
-    let system = stance.wrap_system(SYSTEM_PROMPT);
+    let system = stance.wrap_system(SYSTEM_PROMPT).to_string() + &confirmed.instruction();
     let content = match super::call_llm(
         llm_config,
         &system,
@@ -179,7 +183,11 @@ pub async fn run_full_report(
     if let Err(e) = std::fs::create_dir_all(&reports_dir) {
         return err(format!("建 reports 目录失败:{}", e));
     }
-    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let ts = format!(
+        "{}_{}",
+        chrono::Local::now().format("%Y%m%d_%H%M%S"),
+        uuid::Uuid::new_v4()
+    );
     let report_path = reports_dir.join(format!("full_{}.md", ts));
     if let Err(e) = std::fs::write(&report_path, &content) {
         return err(format!("写完整报告 MD 失败:{}", e));
@@ -188,15 +196,11 @@ pub async fn run_full_report(
 
     // 5) 写 cases
     let now = chrono::Utc::now().to_rfc3339();
-    if let Err(e) =
-        sqlx::query("UPDATE cases SET full_report_path = ?, full_report_at = ? WHERE id = ?")
-            .bind(&report_path_str)
-            .bind(&now)
-            .bind(case_id)
-            .execute(pool)
-            .await
+    if let Err(e) = snapshot
+        .save(pool, case_id, 3, &report_path_str, &now)
+        .await
     {
-        crate::dlog!("[full_report] 写 cases 失败:{}", e);
+        return err(e);
     }
 
     FullReportResult {

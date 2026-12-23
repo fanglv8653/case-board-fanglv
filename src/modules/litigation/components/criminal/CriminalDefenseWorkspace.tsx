@@ -77,13 +77,15 @@ export function CriminalDefenseWorkspace({
   onRecognizeMaterials,
   recognizingMaterials,
   taskPanel,
+  readingOnly=false,
 }: {
   caseId: string;
   documents: Document[];
   onOpenDocument?: (document: Document, page?: number | null) => void;
-  onRecognizeMaterials: () => Promise<void>;
-  recognizingMaterials: boolean;
-  taskPanel: ReactNode;
+  onRecognizeMaterials?: () => Promise<void>;
+  recognizingMaterials?: boolean;
+  taskPanel?: ReactNode;
+  readingOnly?: boolean;
 }) {
   const [zone, setZone] = useState<WorkspaceZone>("materials");
   const [bundle, setBundle] = useState<Awaited<ReturnType<typeof loadCriminalWorkspace>> | null>(null);
@@ -106,14 +108,14 @@ export function CriminalDefenseWorkspace({
   const reload = useCallback(async () => {
     setLoading(true);
     try {
-      setBundle(await loadCriminalWorkspace(caseId));
+      setBundle(await loadCriminalWorkspace(caseId,readingOnly));
     } catch (cause) {
       const error = asWorkspaceError(cause);
       toast(`五区工作台加载失败：${error.message}`, "error");
     } finally {
       setLoading(false);
     }
-  }, [caseId]);
+  }, [caseId,readingOnly]);
 
   useEffect(() => {
     void reload();
@@ -255,9 +257,9 @@ export function CriminalDefenseWorkspace({
         <div>
           <div className="flex items-center gap-2">
             <ShieldCheck className="size-5" />
-            <h2 className="text-lg font-semibold tracking-tight">个人刑辩五区工作台</h2>
+            <h2 className="text-lg font-semibold tracking-tight">{readingOnly?"阅卷笔记与证据争点":"个人刑辩五区工作台"}</h2>
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">材料—争点—分析—文书—任务全程留痕；模型结果默认待律师复核。</p>
+          <p className="mt-1 text-xs text-muted-foreground">{readingOnly?"记录事实和卷页，关联支持、反驳证据或证据缺口。":"材料—争点—分析—文书—任务全程留痕；模型结果默认待律师复核。"}</p>
         </div>
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           {(summary?.invalid_citations ?? 0) > 0 && <RiskBadge>{summary?.invalid_citations} 条来源失效</RiskBadge>}
@@ -268,8 +270,8 @@ export function CriminalDefenseWorkspace({
         </div>
       </div>
 
-      <nav className="grid grid-cols-2 border-b border-border bg-muted/20 md:grid-cols-5" aria-label="刑辩工作台分区">
-        {WORKSPACE_ZONES.map((item) => (
+      <nav className="grid grid-cols-2 border-b border-border bg-muted/20 " aria-label="刑辩工作台分区">
+        {WORKSPACE_ZONES.filter(item=>!readingOnly||item.id==="materials"||item.id==="evidence").map((item) => (
           <button
             key={item.id}
             type="button"
@@ -307,6 +309,7 @@ export function CriminalDefenseWorkspace({
                   setZone("evidence");
                 }}
                 onAddCitation={(note) => setCitationTarget({ owner_type: "review_note", owner_id: note.id, label: note.title })}
+                readingOnly={readingOnly}
                 selectedDocumentIds={selectedDocumentIds}
                 onToggleDocument={(id) => setSelectedDocumentIds(toggleSet(selectedDocumentIds, id))}
               />
@@ -315,6 +318,7 @@ export function CriminalDefenseWorkspace({
               <EvidenceZone
                 evidence={bundle?.evidence_items ?? []}
                 issues={bundle?.issues ?? []}
+                readingOnly={readingOnly}
                 issueLinks={bundle?.issue_evidence_links ?? []}
                 evidenceForm={evidenceForm}
                 setEvidenceForm={setEvidenceForm}
@@ -387,17 +391,18 @@ function MaterialsZone(props: {
   documents: Document[]; notes: CriminalReviewNote[]; form: { title: string; content: string; note_type: "general" | "fact" | "question" | "contradiction" | "todo"; document_id: string };
   setForm: React.Dispatch<React.SetStateAction<{ title: string; content: string; note_type: "general" | "fact" | "question" | "contradiction" | "todo"; document_id: string }>>;
   onCreate: () => void; onReview: (row: CriminalReviewNote, decision: ReviewDecision) => void; busy: string | null;
-  onOpenDocument: (doc: Document) => void; onOpenCitation: (citation: WorkspaceCitation) => void; onRecognizeMaterials: () => Promise<void>;
-  recognizingMaterials: boolean; onCreateEvidence: (note: CriminalReviewNote) => void;
+  onOpenDocument: (doc: Document) => void; onOpenCitation: (citation: WorkspaceCitation) => void; onRecognizeMaterials?: () => Promise<void>;
+  readingOnly?:boolean;
+  recognizingMaterials?: boolean; onCreateEvidence: (note: CriminalReviewNote) => void;
   selectedDocumentIds: Set<string>; onToggleDocument: (id: string) => void;
   onAddCitation: (note: CriminalReviewNote) => void;
 }) {
   return <div className="space-y-5">
-    <SectionIntro icon={<FileSearch className="size-4" />} title="材料阅卷区" description="识别状态、文档定位、页码引用和人工阅卷笔记集中处理；重新识别不会覆盖人工笔记。" action={<Button size="sm" variant="outline" onClick={() => void props.onRecognizeMaterials()} disabled={props.recognizingMaterials}>{props.recognizingMaterials ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}重新识别材料</Button>} />
+    <SectionIntro icon={<FileSearch className="size-4" />} title="材料阅卷区" description="记录材料事实，保存后可以补充页码和原文摘录。重新识别不会覆盖人工笔记。" action={props.onRecognizeMaterials && <Button size="sm" variant="outline" onClick={() => void props.onRecognizeMaterials?.()} disabled={props.recognizingMaterials}>{props.recognizingMaterials ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}重新识别材料</Button>} />
     <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(280px,0.75fr)]">
       <div className="space-y-2">
         <Subheading>材料清单</Subheading>
-        {props.documents.length ? props.documents.map((doc) => <div key={doc.id} className="flex w-full items-center gap-2 rounded-lg border border-border p-3 hover:bg-muted/40"><input type="checkbox" checked={props.selectedDocumentIds.has(doc.id)} onChange={() => props.onToggleDocument(doc.id)} aria-label={`选择材料 ${doc.filename}`} /><button type="button" onClick={() => props.onOpenDocument(doc)} className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left"><span className="min-w-0"><span className="block truncate text-sm font-medium">{doc.filename}</span><span className="text-xs text-muted-foreground">{doc.category || "未分类"} · {doc.extraction_status || "未识别"}</span></span>{doc.missing ? <RiskBadge>来源失效</RiskBadge> : doc.extraction_status === "done" ? <StatusBadge status="confirmed" /> : <PendingBadge>需人工复核</PendingBadge>}</button></div>) : <Empty text="尚无案件材料；手工阅卷与模板仍可使用。" />}
+        {props.documents.length ? props.documents.map((doc) => <div key={doc.id} className="flex w-full items-center gap-2 rounded-lg border border-border p-3 hover:bg-muted/40">{!props.readingOnly&&<input type="checkbox" checked={props.selectedDocumentIds.has(doc.id)} onChange={() => props.onToggleDocument(doc.id)} aria-label={`选择材料 ${doc.filename}`} />}<button type="button" onClick={() => props.onOpenDocument(doc)} className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left"><span className="min-w-0"><span className="block truncate text-sm font-medium">{doc.filename}</span><span className="text-xs text-muted-foreground">{doc.category || "未分类"}</span></span>{doc.missing ? <RiskBadge>来源失效</RiskBadge> : doc.extraction_status === "done" ? <span className="shrink-0 text-xs text-muted-foreground">识别完成 · 待阅卷</span> : <PendingBadge>需人工复核</PendingBadge>}</button></div>) : <Empty text="尚无案件材料；手工阅卷与模板仍可使用。" />}
       </div>
       <EditorCard title="新增阅卷笔记">
         <Input value={props.form.title} onChange={(value) => props.setForm((f) => ({ ...f, title: value }))} placeholder="笔记标题" />
@@ -411,6 +416,7 @@ function MaterialsZone(props: {
 }
 
 function EvidenceZone(props: {
+  readingOnly?:boolean;
   caseId: string; evidence: CriminalEvidenceItem[]; issues: CriminalIssue[]; issueLinks: Awaited<ReturnType<typeof loadCriminalWorkspace>>["issue_evidence_links"]; evidenceForm: EvidenceForm;
   setEvidenceForm: React.Dispatch<React.SetStateAction<EvidenceForm>>; assessmentStatuses: Record<AssessmentKey, AssessmentStatus>; setAssessmentStatuses: React.Dispatch<React.SetStateAction<Record<AssessmentKey, AssessmentStatus>>>;
   issueForm: { neutral_title: string; issue_type: string; description: string; position: "neutral" | "prosecution" | "defense" };
@@ -432,8 +438,8 @@ function EvidenceZone(props: {
       <EditorCard title="新增证据卡"><Input value={props.evidenceForm.name} onChange={(v) => props.setEvidenceForm((f) => ({ ...f, name: v }))} placeholder="证据名称" /><div className="grid grid-cols-2 gap-2"><Input value={props.evidenceForm.evidence_type} onChange={(v) => props.setEvidenceForm((f) => ({ ...f, evidence_type: v }))} placeholder="证据类型" /><Input value={props.evidenceForm.proof_purpose} onChange={(v) => props.setEvidenceForm((f) => ({ ...f, proof_purpose: v }))} placeholder="证明目的" /></div><Textarea value={props.evidenceForm.source_description} onChange={(v) => props.setEvidenceForm((f) => ({ ...f, source_description: v }))} placeholder="来源说明" /><div className="grid gap-2 md:grid-cols-2">{([['authenticity','真实性'],['legality','合法性'],['relevance','关联性'],['admissibility','证据能力'],['probative_force','证明力'],['corroboration','印证关系'],['exclusion_clue','排非线索'],['reasonable_doubt','合理怀疑影响']] as const).map(([key,label]) => <label key={key} className="space-y-1"><span className="text-xs text-muted-foreground">{label}</span><Select value={props.assessmentStatuses[key]} onChange={(v) => props.setAssessmentStatuses((current) => ({ ...current, [key]: v as AssessmentStatus }))} options={[["not_reviewed", "未审查"], ["supported", "支持"], ["doubtful", "存疑"], ["adverse", "不利"]]} /><Textarea rows={2} value={props.evidenceForm[key]} onChange={(v) => props.setEvidenceForm((f) => ({ ...f, [key]: v }))} placeholder={`记录${label}理由；存疑项保留待律师判断`} /></label>)}</div><Button size="sm" onClick={props.onCreateEvidence}>保存并提交复核</Button></EditorCard>
       <EditorCard title="新增控辩争点"><Input value={props.issueForm.neutral_title} onChange={(v) => props.setIssueForm((f) => ({ ...f, neutral_title: v }))} placeholder="中性争点标题" /><div className="grid grid-cols-2 gap-2"><Select value={props.issueForm.issue_type} onChange={(v) => props.setIssueForm((f) => ({ ...f, issue_type: v }))} options={[["fact", "事实争点"], ["element", "构成要件"], ["procedure", "程序争点"], ["evidence_conflict", "证据矛盾"], ["evidence_gap", "证据缺口"], ["sentencing", "量刑争点"], ["other", "其他"]]} /><Select value={props.issueForm.position} onChange={(v) => props.setIssueForm((f) => ({ ...f, position: v as typeof f.position }))} options={[["neutral", "中性"], ["prosecution", "控方"], ["defense", "辩方"]]} /></div><Textarea value={props.issueForm.description} onChange={(v) => props.setIssueForm((f) => ({ ...f, description: v }))} placeholder="控辩观点、矛盾、构成要件对应和证据缺口" /><Button size="sm" onClick={props.onCreateIssue}>保存并提交复核</Button></EditorCard>
     </div>
-    <div className="grid gap-4 lg:grid-cols-2"><div><Subheading>证据卡片</Subheading><RecordList empty="暂无证据卡片。">{props.evidence.map((row) => <RecordCard key={row.id} selected={props.selectedEvidenceIds.has(row.id)} onToggleSelected={() => props.onToggleEvidence(row.id)} title={row.name} description={`${row.evidence_type || "未分类"} · ${row.proof_purpose || "未填写证明目的"}\n${row.source_description || ""}`} status={row.review_status} origin={row.origin} citations={row.citations} onOpenCitation={props.onOpenCitation} actions={<><Button size="sm" variant="ghost" onClick={() => props.onAddCitation(row)}><Link2 className="size-3" />添加来源</Button><ReviewActions row={row} busy={props.busy} onReview={(decision) => props.onReviewEvidence(row, decision)} /></>} />)}</RecordList></div><div><Subheading>争点与证据缺口</Subheading><RecordList empty="暂无争点。">{props.issues.map((row) => <RecordCard key={row.id} selected={props.selectedIssueIds.has(row.id)} onToggleSelected={() => props.onToggleIssue(row.id)} title={row.neutral_title} description={`${row.issue_type} · ${row.position}\n${row.description}`} status={row.review_status} origin={row.origin} citations={row.citations} onOpenCitation={props.onOpenCitation} actions={<><Button size="sm" variant="ghost" onClick={() => props.onAnalyze(row)}>进入分析<ChevronRight className="size-3" /></Button><ReviewActions row={row} busy={props.busy} onReview={(decision) => props.onReviewIssue(row, decision)} /></>} />)}</RecordList></div></div>
-    <EditorCard title="建立证据—争点关系 / 证据缺口"><div className="grid gap-2 md:grid-cols-3"><Select value={linkForm.issue_id} onChange={(v) => setLinkForm((f) => ({ ...f, issue_id: v }))} options={[["", "选择争点"], ...props.issues.map((row) => [row.id, row.neutral_title])]} /><Select value={linkForm.relation} onChange={(v) => setLinkForm((f) => ({ ...f, relation: v as typeof f.relation, evidence_id: v === "gap" ? "" : f.evidence_id }))} options={[["supports", "支持"], ["contradicts", "矛盾"], ["weakens", "削弱"], ["contextual", "背景"], ["gap", "证据缺口"]]} /><Select value={linkForm.evidence_id} onChange={(v) => setLinkForm((f) => ({ ...f, evidence_id: v }))} options={[["", linkForm.relation === "gap" ? "缺口无需证据" : "选择证据"], ...props.evidence.map((row) => [row.id, row.name])]} /></div><Textarea rows={2} value={linkForm.explanation} onChange={(v) => setLinkForm((f) => ({ ...f, explanation: v }))} placeholder="说明该证据如何支持、矛盾、削弱争点，或具体缺少什么证据" /><Button size="sm" onClick={saveLink}>保存关系</Button><RecordList empty="暂无证据—争点关系。">{props.issueLinks.map((link) => { const issue = props.issues.find((row) => row.id === link.issue_id); const evidence = props.evidence.find((row) => row.id === link.evidence_id); return <RecordCard key={link.id} title={`${issue?.neutral_title ?? "争点"} · ${relationLabel(link.relation)}`} description={link.relation === "gap" ? `证据缺口：${link.explanation}` : `${evidence?.name ?? "证据"}：${link.explanation}`} status={link.review_status} origin={link.origin} actions={<ReviewActions row={link} busy={props.busy} onReview={(decision) => void props.runAction(`review-${link.id}`, () => workspaceCommands.reviewIssueEvidenceLink(link.id, decision, link.revision), decision === "confirm" ? "关系已由律师确认" : "关系审核状态已更新")} />} />; })}</RecordList></EditorCard>
+    <div className="grid gap-4 lg:grid-cols-2"><div><Subheading>证据卡片</Subheading><RecordList empty="暂无证据卡片。">{props.evidence.map((row) => <RecordCard key={row.id} selected={props.selectedEvidenceIds.has(row.id)} onToggleSelected={props.readingOnly?undefined:()=>props.onToggleEvidence(row.id)} title={row.name} description={`${row.evidence_type || "未分类"} · ${row.proof_purpose || "未填写证明目的"}\n${row.source_description || ""}`} status={row.review_status} origin={row.origin} citations={row.citations} onOpenCitation={props.onOpenCitation} actions={<><Button size="sm" variant="ghost" onClick={() => props.onAddCitation(row)}><Link2 className="size-3" />添加来源</Button><ReviewActions row={row} busy={props.busy} onReview={(decision) => props.onReviewEvidence(row, decision)} /></>} />)}</RecordList></div><div><Subheading>争点与证据缺口</Subheading><RecordList empty="暂无争点。">{props.issues.map((row) => <RecordCard key={row.id} selected={props.selectedIssueIds.has(row.id)} onToggleSelected={props.readingOnly?undefined:()=>props.onToggleIssue(row.id)} title={row.neutral_title} description={[row.issue_type,row.position,row.description].filter(Boolean).join(" · ")} status={row.review_status} origin={row.origin} citations={row.citations} onOpenCitation={props.onOpenCitation} actions={<>{!props.readingOnly&&<Button size="sm" variant="ghost" onClick={() => props.onAnalyze(row)}>进入分析<ChevronRight className="size-3" /></Button>}<ReviewActions row={row} busy={props.busy} onReview={(decision) => props.onReviewIssue(row, decision)} /></>} />)}</RecordList></div></div>
+    <EditorCard title="建立证据—争点关系 / 证据缺口"><div className="grid gap-2 md:grid-cols-3"><Select value={linkForm.issue_id} onChange={(v) => setLinkForm((f) => ({ ...f, issue_id: v }))} options={[["", "选择争点"], ...props.issues.map((row) => [row.id, row.neutral_title])]} /><Select value={linkForm.relation} onChange={(v) => setLinkForm((f) => ({ ...f, relation: v as typeof f.relation, evidence_id: v === "gap" ? "" : f.evidence_id }))} options={[["supports", "支持"], ["contradicts", "矛盾"], ["weakens", "削弱"], ["contextual", "背景"], ["gap", "证据缺口"]]} /><Select value={linkForm.evidence_id} onChange={(v) => setLinkForm((f) => ({ ...f, evidence_id: v }))} options={[["", linkForm.relation === "gap" ? "缺口无需证据" : "选择证据"], ...props.evidence.map((row) => [row.id, row.name])]} /></div><Textarea rows={2} value={linkForm.explanation} onChange={(v) => setLinkForm((f) => ({ ...f, explanation: v }))} placeholder="说明该证据如何支持、矛盾、削弱争点，或具体缺少什么证据" /><Button size="sm" onClick={saveLink}>保存关系</Button><RecordList empty="暂无证据—争点关系。">{props.issueLinks.map((link) => { const issue = props.issues.find((row) => row.id === link.issue_id); const evidence = props.evidence.find((row) => row.id === link.evidence_id); return <RecordCard key={link.id} title={`${issue?.neutral_title ?? "争点"} · ${relationLabel(link.relation)}`} description={link.relation === "gap" ? `证据缺口：${link.explanation}` : `${evidence?.name ?? "证据"}：${link.explanation}`} status={link.review_status} origin={link.origin} citations={link.relation==="gap"?[]:evidence?.citations} onOpenCitation={props.onOpenCitation} actions={<ReviewActions row={link} busy={props.busy} onReview={(decision) => void props.runAction(`review-${link.id}`, () => workspaceCommands.reviewIssueEvidenceLink(link.id, decision, link.revision), decision === "confirm" ? "关系已由律师确认" : "关系审核状态已更新")} />} />; })}</RecordList></EditorCard>
   </div>;
 }
 

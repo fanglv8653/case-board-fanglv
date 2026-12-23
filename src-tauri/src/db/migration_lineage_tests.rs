@@ -748,8 +748,8 @@ async fn fresh_database_reaches_current_lineage_and_all_frozen_sentinels() {
         .expect("inspect failed migration count");
 
     assert_eq!(actual_versions, embedded_versions);
-    assert_eq!(actual_versions.len(), 67);
-    assert_eq!(actual_versions.last(), Some(&68));
+    assert_eq!(actual_versions.len(), 69);
+    assert_eq!(actual_versions.last(), Some(&70));
     assert!(!actual_versions.contains(&36), "version 36 is a legal gap");
     assert_eq!(failed, 0);
     pool.close().await;
@@ -868,7 +868,7 @@ fn rc_local_production_init_child() {
         .fetch_one(&pool)
         .await
         .expect("inspect production migration state");
-        assert_eq!(state, (67, 68, 1));
+        assert_eq!(state, (69, 70, 1));
         assert_eq!(
             sqlx::query_scalar::<_, String>(
                 "SELECT name FROM cases WHERE id='rc-pre-0063-marker'",
@@ -923,7 +923,7 @@ async fn audited_legacy_migration_36_upgrades_through_production_init_and_preser
     .fetch_one(&pool)
     .await
     .expect("inspect upgraded compatibility lineage");
-    assert_eq!(state, (68, 68, 1, 1));
+    assert_eq!(state, (70, 70, 1, 1));
     let after_legacy_row: RawMigrationHistoryRow = sqlx::query_as(
         "SELECT version, description, installed_on, success, checksum, execution_time
          FROM _sqlx_migrations WHERE version=36",
@@ -979,7 +979,7 @@ async fn authorized_preflight_then_missing_v36_fails_without_forging_history() {
     .fetch_one(&pool)
     .await
     .expect("inspect migration history after unconditional placeholder failure");
-    assert_eq!(migration_state, (0, 68));
+    assert_eq!(migration_state, (0, 70));
     pool.close().await;
 }
 
@@ -1336,6 +1336,37 @@ async fn complete_pre_0063_wal_pair_is_backed_up_recovered_and_idempotent() {
         "WAL bridge marker"
     );
     migrated.close().await;
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn reopen_wal_mode_database_after_external_read_only_inspection() {
+    // VACUUM INTO gives a DELETE-mode fixture. First run the app to leave a
+    // real WAL-mode main file, then simulate an external read-only inspector.
+    let (_directory, database) = migrated_fixture("wal-mode-empty-reader").await;
+    let path = database.to_str().unwrap();
+    let app = init_pool(path).await.unwrap();
+    app.close().await;
+    assert_eq!(&std::fs::read(&database).unwrap()[18..20], &[2, 2]);
+    let reader = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(&database).read_only(true))
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM cases")
+        .fetch_one(&reader)
+        .await
+        .unwrap();
+    reader.close().await;
+    assert_eq!(std::fs::metadata(sidecar_path(&database, "-wal")).unwrap().len(), 0);
+    assert!(sidecar_path(&database, "-shm").is_file());
+    let reopened = init_pool(path).await.expect("reopen after read-only inspection");
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM cases")
+        .fetch_one(&reopened)
+        .await
+        .unwrap();
+    assert_eq!(after, count);
+    reopened.close().await;
 }
 
 #[cfg(target_os = "windows")]
@@ -1716,7 +1747,7 @@ async fn complete_current_wal_pair_is_backed_up_recovered_and_reopened() {
             .fetch_one(&reopened)
             .await
             .expect("read migration head after reopen");
-    assert_eq!(max_version, 68);
+    assert_eq!(max_version, 70);
     reopened.close().await;
 }
 

@@ -369,6 +369,7 @@ async fn run_material_processing_batch(
             );
             continue;
         }
+        let cache_only = item.text_only_retry;
         let guard =
             ExtractionExecutionGuard::new(pool.clone(), item.id.clone(), claim_token.clone());
         let mut outcome = DocOutcome::Failed {
@@ -393,6 +394,7 @@ async fn run_material_processing_batch(
                 round_num == ROUND_CONCURRENCY.len(),
                 &throttle,
                 Some(&guard),
+                cache_only,
             )
             .await;
             if !matches!(outcome, DocOutcome::Failed { .. }) {
@@ -404,6 +406,21 @@ async fn run_material_processing_batch(
         }
 
         if !crate::db::material_queue::execution_allowed(pool, &item.id, &claim_token).await? {
+            // A removed material must not strand a running claim. A paused claim belongs to the queue controller.
+            let still_running:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM material_processing_items i JOIN material_processing_batches b ON b.id=i.batch_id WHERE i.id=? AND i.claim_token=? AND i.status='running' AND b.status='running')")
+              .bind(&item.id).bind(&claim_token).fetch_one(pool).await.map_err(|e|e.to_string())?;
+            if still_running {
+                sqlx::query("UPDATE documents SET extraction_status='skipped',last_error='识别权限已撤销' WHERE id=? AND extraction_status IN ('pending','processing') AND NOT EXISTS(SELECT 1 FROM recognition_allowed WHERE id=?)")
+                    .bind(&doc.id).bind(&doc.id).execute(pool).await.map_err(|e|e.to_string())?;
+                crate::db::material_queue::fail_item(
+                    pool,
+                    item.id,
+                    claim_token,
+                    Some("processing".into()),
+                    Some("识别权限已撤销".into()),
+                )
+                .await?;
+            }
             continue;
         }
         match &outcome {
@@ -448,6 +465,9 @@ async fn settle_without_network_if_document_terminal(
     if !matches!(extraction_status, "done" | "skipped") {
         return Ok(false);
     }
+    ExtractionExecutionGuard::new(pool.clone(), item_id.to_string(), claim_token.to_string())
+        .record_outcome(false, true)
+        .await?;
     crate::db::material_queue::finish_item(pool, item_id, claim_token).await?;
     Ok(true)
 }
@@ -482,33 +502,91 @@ pub async fn trigger_reextract(
     doc_id: &str,
     ocr_backend_override: Option<&str>,
 ) -> Result<String, String> {
-    crate::db::documents::reset_for_reextract(pool, doc_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    // 写/清文档级 OCR 覆盖(必须在 get_document_by_id 之前,这样取回的 doc 带上覆盖,
-    // 随 spawn_extraction → process_one_doc 生效)。
-    crate::db::documents::set_ocr_backend_override(pool, doc_id, ocr_backend_override)
-        .await
-        .map_err(|e| e.to_string())?;
-    let doc = crate::db::documents::get_document_by_id(pool, doc_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "文档不存在或已删除".to_string())?;
-    let case_id = doc.case_id.clone();
-    let filename = doc.filename.clone();
-    crate::db::material_queue::save_decisions(
+    let doc = retry_document(pool, doc_id).await?;
+    let name = doc.filename.clone();
+    enqueue_retry(
+        app,
         pool,
-        &case_id,
-        &[crate::db::material_queue::MaterialDecisionInput {
-            source_path: doc.source_path.clone(),
-            disposition: "recognize".to_string(),
-            document_id: Some(doc.id.clone()),
-        }],
+        &doc.case_id,
+        std::slice::from_ref(&doc),
+        Default::default(),
+        ocr_backend_override,
     )
     .await?;
-    // run_analysis=false:重识别单文档不自动跑全案分析(省钱),用户识别完一批后手动点「重新分析」。
-    spawn_extraction(app, pool.clone(), case_id, vec![doc], false);
-    Ok(filename)
+    Ok(name)
+}
+
+async fn retry_document(pool: &SqlitePool, id: &str) -> Result<Document, String> {
+    let doc = crate::db::documents::get_document_by_id(pool, id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("文档不存在或已删除")?;
+    let allowed: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM recognition_allowed WHERE id=?)")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    if !allowed {
+        return Err("此材料未获识别授权或已忽略，请先核对材料范围".into());
+    }
+    Ok(doc)
+}
+
+async fn enqueue_retry(
+    app: AppHandle,
+    pool: &SqlitePool,
+    case_id: &str,
+    docs: &[Document],
+    cache_ids: std::collections::HashSet<String>,
+    backend: Option<&str>,
+) -> Result<(), String> {
+    use crate::db::material_queue as mq;
+    let items = docs
+        .iter()
+        .map(|d| mq::MaterialQueueItemInput {
+            source_path: d.source_path.clone(),
+            document_id: Some(d.id.clone()),
+        })
+        .collect::<Vec<_>>();
+    let opts = mq::RetryOptions {
+        cache_ids,
+        backend: backend.map(str::to_owned),
+    };
+    let batch = mq::create_checked_batch(pool, case_id, &items, Some(&opts)).await?;
+    mq::start_batch(pool, &batch.batch.id).await?;
+    spawn_material_processing_batch(app, pool.clone(), batch.batch.id);
+    Ok(())
+}
+
+// Never fall back to a network OCR request after promising a text-only retry.
+fn retry_text(doc: &Document) -> Option<String> {
+    if doc.is_ai_artifact
+        || is_archival_category(doc.category.as_deref())
+        || doc.stage.as_deref() == Some("身份信息")
+    {
+        return None;
+    }
+    let expected = extracts_dir_for_case(&doc.case_id)
+        .ok()?
+        .join(format!("{}.md", doc.id));
+    verified_text(doc, &expected)
+}
+fn verified_text(doc: &Document, expected: &Path) -> Option<String> {
+    let meta = std::fs::metadata(&doc.source_path).ok()?;
+    let stamp: chrono::DateTime<chrono::Utc> = meta.modified().ok()?.into();
+    if meta.len() != doc.size_bytes as u64
+        || doc.modified_at.as_deref() != Some(stamp.to_rfc3339().as_str())
+    {
+        return None;
+    }
+    let saved = Path::new(doc.extracted_text_path.as_deref()?);
+    if expected != saved || saved.symlink_metadata().ok()?.file_type().is_symlink() {
+        return None;
+    }
+    std::fs::read_to_string(saved)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -518,29 +596,36 @@ pub struct CachedRetryReport {
     pub error: Option<String>,
 }
 
-/// 兼容旧的缓存重试入口，但实际执行统一进入持久队列。
-///
-/// 缓存文本的 LLM 重试此前绕过 claim/token，无法可靠暂停或取消。为保证所有外部调用
-/// 都受执行令牌控制，此入口不再直接调用 LLM；由队列工作器按统一策略处理。
 pub async fn trigger_reextract_cached(
     app: AppHandle,
     pool: &SqlitePool,
     doc_id: &str,
 ) -> Result<CachedRetryReport, String> {
-    trigger_reextract(app, pool, doc_id, None).await?;
+    let d = retry_document(pool, doc_id).await?;
+    if retry_text(&d).is_none() {
+        return Err("无可用缓存，未启动 OCR。请检查原件后选择重新抽取。".into());
+    }
+    enqueue_retry(
+        app,
+        pool,
+        &d.case_id,
+        std::slice::from_ref(&d),
+        [d.id.clone()].into(),
+        None,
+    )
+    .await?;
     Ok(CachedRetryReport {
         used_cached_text: false,
-        status: "pending".into(),
+        status: "queued_text_only".into(),
         error: None,
     })
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CriminalCaseReextractReport {
-    pub cached_count: usize,
-    pub scheduled_ocr_count: usize,
-    pub failed_count: usize,
-    pub errors: Vec<String>,
+    pub queued_text_count: usize,
+    pub queued_source_count: usize,
+    pub skipped_count: usize,
 }
 
 fn require_criminal_material_domain(legal_domain: &str) -> Result<(), String> {
@@ -568,61 +653,36 @@ pub async fn reextract_criminal_case_materials(
     let docs = crate::db::documents::list_documents_by_case(pool, case_id)
         .await
         .map_err(|e| format!("MATERIAL_UNREADABLE: 读取案件材料清单失败: {e}"))?;
-    let mut cached_count = 0;
-    let mut missing = Vec::new();
-    let mut errors = Vec::new();
-    for doc in docs
+    let allowed: std::collections::HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT id FROM recognition_allowed WHERE case_id=?")
+            .bind(case_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+    let total = docs.len();
+    let docs = docs
         .into_iter()
-        .filter(|d| d.deleted_at.is_none() && !d.is_ai_artifact)
-    {
-        if doc
-            .extracted_text_path
-            .as_deref()
-            .is_some_and(|path| std::fs::read_to_string(path).is_ok())
-        {
-            match trigger_reextract_cached(app.clone(), pool, &doc.id).await {
-                Ok(_) => cached_count += 1,
-                Err(e) => errors.push(format!(
-                    "RECOGNITION_ENGINE_FAILED: {}: {}",
-                    doc.filename, e
-                )),
-            }
-        } else {
-            crate::db::documents::reset_for_reextract(pool, &doc.id)
-                .await
-                .map_err(|e| format!("RECOGNITION_ENGINE_FAILED: 重置材料状态失败: {e}"))?;
-            crate::db::documents::set_ocr_backend_override(pool, &doc.id, None)
-                .await
-                .map_err(|e| format!("RECOGNITION_ENGINE_FAILED: 重置 OCR 路由失败: {e}"))?;
-            let mut refreshed = crate::db::documents::get_document_by_id(pool, &doc.id)
-                .await
-                .map_err(|e| format!("MATERIAL_UNREADABLE: 重读材料失败: {e}"))?
-                .ok_or_else(|| format!("MATERIAL_UNREADABLE: 文档已不存在: {}", doc.filename))?;
-            refreshed.extraction_status = "pending".into();
-            missing.push(refreshed);
-        }
-    }
-    if cached_count == 0 && missing.is_empty() && errors.is_empty() {
-        return Err("MATERIAL_UNREADABLE: 案件中没有可识别的材料".into());
-    }
-    let scheduled_ocr_count = missing.len();
-    if !missing.is_empty() {
-        let decisions = missing
-            .iter()
-            .map(|doc| crate::db::material_queue::MaterialDecisionInput {
-                source_path: doc.source_path.clone(),
-                disposition: "recognize".to_string(),
-                document_id: Some(doc.id.clone()),
-            })
-            .collect::<Vec<_>>();
-        crate::db::material_queue::save_decisions(pool, case_id, &decisions).await?;
-        spawn_extraction(app, pool.clone(), case_id.to_string(), missing, false);
+        .filter(|d| {
+            allowed.contains(&d.id)
+                && !is_archival_category(d.category.as_deref())
+                && d.stage.as_deref() != Some("身份信息")
+        })
+        .collect::<Vec<_>>();
+    let cached: std::collections::HashSet<String> = docs
+        .iter()
+        .filter(|d| retry_text(d).is_some())
+        .map(|d| d.id.clone())
+        .collect();
+    let queued_text_count = cached.len();
+    if !docs.is_empty() {
+        enqueue_retry(app, pool, case_id, &docs, cached, None).await?;
     }
     Ok(CriminalCaseReextractReport {
-        cached_count,
-        scheduled_ocr_count,
-        failed_count: errors.len(),
-        errors,
+        queued_text_count,
+        queued_source_count: docs.len() - queued_text_count,
+        skipped_count: total - docs.len(),
     })
 }
 
@@ -651,6 +711,7 @@ async fn process_one_doc(
     is_final_round: bool,
     throttle: &SubmitThrottle,
     execution_guard: Option<&crate::ingest::extractor::ExtractionExecutionGuard>,
+    cache_only: bool,
 ) -> DocOutcome {
     // 文件名加轮次后缀(第 2/3 轮),前端能感知"在重试"
     let display_name = if round_num > 1 {
@@ -723,7 +784,24 @@ async fn process_one_doc(
     //      (风险告知书/谈话笔录/反馈卡/送达确认书 等)+ 身份信息(隐私,无分析价值)。
     //      上下文排除在 constitution.rs 用 is_archival_category 把关;这里只负责抽文本归档。
     //   C. 纯跳过:AI 产物(已是结构化 .md,再抽回上下文会自证循环)。
-    let result = if let Some(backend) = doc.ocr_backend_override.clone() {
+    let result = if cache_only {
+        match retry_text(&doc) {
+            Some(text) => {
+                crate::ingest::extractor::extract_cached_text(
+                    llm_config,
+                    text,
+                    &doc.filename,
+                    doc.category.as_deref(),
+                    execution_guard,
+                )
+                .await
+            }
+            None => ExtractResult::Failed {
+                error: "缓存已失效，未启动 OCR，请核对原件".into(),
+                metrics: vec![],
+            },
+        }
+    } else if let Some(backend) = doc.ocr_backend_override.clone() {
         // 2026-06-13:用户对该文档点了「去水印重识别」→ 强制走该 OCR 后端(PP-OCRv6+去水印),
         // 绕过归档短路与文本层、不回退;让带水印的工商调档件也能完整抽。
         if ocr_ctx.cloud_enabled && might_hit_mineru(&doc.filename) {
@@ -798,6 +876,21 @@ async fn process_one_doc(
         }
     }
 
+    if let Some(guard) = execution_guard {
+        if let Err(error) = guard.ensure_allowed().await {
+            return DocOutcome::Failed { error };
+        }
+        let ocr = collected_metrics
+            .iter()
+            .any(|m| m.stage == "ocr" && m.outcome == "ok");
+        let skipped = matches!(
+            &result,
+            ExtractResult::Skipped { .. } | ExtractResult::TextOnly { .. }
+        );
+        if let Err(error) = guard.record_outcome(ocr, skipped).await {
+            return DocOutcome::Failed { error };
+        }
+    }
     let outcome = match result {
         ExtractResult::Extracted {
             fields,
@@ -812,19 +905,23 @@ async fn process_one_doc(
                 });
             }
             let json = serde_json::to_string(&fields).unwrap_or_else(|_| "null".into());
-            let extracted_text_path = match write_extracted_md(case_id, &doc.id, &text_md) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    let detail = format!("保存抽取正文失败: {}", e);
-                    crate::dlog!("[pipeline] {}", detail);
-                    let _ = sqlx::query(
+            let extracted_text_path = if cache_only {
+                doc.extracted_text_path.clone()
+            } else {
+                match write_extracted_md(case_id, &doc.id, &text_md) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        let detail = format!("保存抽取正文失败: {}", e);
+                        crate::dlog!("[pipeline] {}", detail);
+                        let _ = sqlx::query(
                         "UPDATE documents SET extraction_status = 'failed', last_error = ? WHERE id = ?",
                     )
                     .bind(&detail)
                     .bind(&doc.id)
                     .execute(pool)
                     .await;
-                    return DocOutcome::Failed { error: detail };
+                        return DocOutcome::Failed { error: detail };
+                    }
                 }
             };
             // A DB write failure is not a successful extraction: report it back to the UI.
@@ -1106,6 +1203,37 @@ mod criminal_reextract_guard_tests {
         assert!(material_execution_gate().try_acquire().is_ok());
     }
 
+    #[tokio::test]
+    async fn cached_text_requires_current_original_and_expected_file() {
+        let pool = crate::db::init_pool(":memory:").await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("sample.pdf");
+        let cache = temp.path().join("sample.md");
+        std::fs::write(&source, "A").unwrap();
+        std::fs::write(&cache, "虚构缓存").unwrap();
+        let stamp: chrono::DateTime<chrono::Utc> = std::fs::metadata(&source)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .into();
+        sqlx::query("INSERT INTO cases(id,name,source_folder) VALUES('c','demo','virtual')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO documents(id,case_id,source_path,filename,modified_at,size_bytes,extracted_text_path) VALUES('d','c',?,'sample.pdf',?,1,?)")
+            .bind(source.to_str()).bind(stamp.to_rfc3339()).bind(cache.to_str()).execute(&pool).await.unwrap();
+        let doc = crate::db::documents::get_document_by_id(&pool, "d")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            super::verified_text(&doc, &cache).as_deref(),
+            Some("虚构缓存")
+        );
+        assert!(super::verified_text(&doc, &source).is_none());
+        std::fs::write(&source, "different").unwrap();
+        assert!(super::verified_text(&doc, &cache).is_none());
+    }
     #[tokio::test]
     async fn terminal_document_claim_settles_without_entering_extraction() {
         let pool = crate::db::init_pool(":memory:").await.unwrap();

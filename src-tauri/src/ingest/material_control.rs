@@ -97,7 +97,9 @@ fn build_preflight(
     let items: Vec<MaterialPreflightItem> = scanned
         .into_iter()
         .map(|doc| {
-            let is_existing = existing_paths.contains(&doc.source_path);
+            // 首次排除的原件有决定但没有文档行，刷新时仍属于已确认材料。
+            let is_existing = existing_paths.contains(&doc.source_path)
+                || saved_decisions.get(&doc.source_path).is_some_and(|d| d == "excluded");
             let default_disposition = saved_decisions
                 .get(&doc.source_path)
                 .cloned()
@@ -338,10 +340,20 @@ pub async fn commit_material_preflight(
         .filter(|decision| decision.disposition == "recognize")
         .map(|decision| decision.source_path.as_str())
         .collect::<HashSet<_>>();
+    let allowed: HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT id FROM recognition_allowed WHERE case_id=?")
+            .bind(&case.id)
+            .fetch_all(pool.inner())
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
     let queue_items = documents
         .iter()
         .filter(|doc| {
-            doc.extraction_status == "pending" && recognize_paths.contains(doc.source_path.as_str())
+            doc.extraction_status == "pending"
+                && allowed.contains(&doc.id)
+                && recognize_paths.contains(doc.source_path.as_str())
         })
         .map(|doc| MaterialQueueItemInput {
             source_path: doc.source_path.clone(),
@@ -461,7 +473,7 @@ mod tests {
                 size_bytes: 10,
                 modified_at: None,
             }],
-            &HashSet::from([path.clone()]),
+            &HashSet::new(), // 排除时未建档
             &HashMap::from([(path, "excluded".to_string())]),
         );
         assert_eq!(preview.items[0].relative_path, "审查起诉/材料.pdf");

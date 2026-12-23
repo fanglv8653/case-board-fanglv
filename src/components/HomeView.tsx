@@ -124,6 +124,7 @@ export interface HomeViewProps {
   onDeleteCase: (caseId: string) => void;
   /** 批量删除选中案件(筛选工具栏「多选」模式)。由 App 弹一次确认 + 逐个删 + 刷新列表。 */
   onDeleteCases: (caseIds: string[]) => void;
+  onCloseArchive: (caseId: string) => void;
   onRestoreCase: (caseId: string) => void;
   /** 飞书日历:点日历事件后导入对应案件文件夹(反查案件池表→有则直接导,否则弹选择器)。 */
   onImportFolder?: (eventTitle: string) => void;
@@ -267,6 +268,7 @@ export function HomeView({
   onImport,
   onDeleteCase,
   onDeleteCases,
+  onCloseArchive,
   onRestoreCase,
   onImportFolder,
   networkStatus = "unknown",
@@ -278,9 +280,14 @@ export function HomeView({
 }: HomeViewProps) {
   const showFullCalendar = shouldMountFullCalendar(mode);
   const [showArchived, setShowArchived] = useState(false);
-  const overviewCases = cases.filter((caseData) => !caseData.archived_at);
-  const listedCases = cases.filter((caseData) =>
-    showArchived ? Boolean(caseData.archived_at) : !caseData.archived_at,
+  // 两个加载效果都会回写状态。空列表也要保持引用稳定，避免反复触发加载。
+  const overviewCases = useMemo(
+    () => cases.filter((caseData) => !caseData.archived_at),
+    [cases],
+  );
+  const listedCases = useMemo(
+    () => showArchived ? cases.filter((caseData) => !!caseData.archived_at) : overviewCases,
+    [showArchived, cases, overviewCases],
   );
   const greeting = getGreeting(userDisplayName);
   const monthLabel = new Date()
@@ -452,10 +459,13 @@ export function HomeView({
     };
   }, []);
 
-  const casesWithOverride = listedCases.map((c) =>
-    !isCriminalCase(c) && c.id in statusOverride
-      ? { ...c, workflow_status: statusOverride[c.id] as StatusId | null }
-      : c,
+  const casesWithOverride = useMemo(
+    () => listedCases.map((c) =>
+      !isCriminalCase(c) && c.id in statusOverride
+        ? { ...c, workflow_status: statusOverride[c.id] as StatusId | null }
+        : c,
+    ),
+    [listedCases, statusOverride],
   );
 
   const caseRows = useMemo<CaseRow[]>(
@@ -567,7 +577,11 @@ export function HomeView({
         : status.id !== "closed" && status.id !== "mediated",
     )
     .map(({ caseData }) => caseData);
-  const upcomingEvents = buildUpcomingEvents(activeCases);
+  const activeIds = new Set(activeCases.map(c=>c.id));
+  const upcomingEvents = dedupeAgendaEvents<UpcomingEvent>([
+    ...buildUpcomingEvents(activeCases),
+    ...criminalDeadlineRowsToAgenda(criminalDeadlineCalendarRows).filter(e=>activeIds.has(e.caseId) && e.daysFromNow>=-30 && e.daysFromNow<=365)
+  ]).sort(importantOrder);
   const activeCaseCount = activeCases.length;
   const calendarEvents = dedupeAgendaEvents([
     ...buildAllCalendarEvents(activeCases),
@@ -584,6 +598,10 @@ export function HomeView({
 
   const handleChangeStatus = async (row: CaseRow, status: DomainStatusId | null) => {
     const caseId = row.caseData.id;
+    if (status==="closed" && isCriminalCase(row.caseData)) {
+      onCloseArchive(caseId);
+      return;
+    }
     const previous = statusOverride[caseId];
     setStatusOverride((m) => ({ ...m, [caseId]: status }));
     try {
@@ -1543,7 +1561,7 @@ function CaseCard({
         )}
       </dl>
       <div className="mt-4 flex items-center justify-between border-t border-border pt-3 text-caption text-muted-foreground">
-        <span className="font-mono">{caseData.agg_computed_at ? "已抽取" : "抽取中..."}</span>
+        <span className="font-mono">{caseData.agg_computed_at ? "已汇总" : "尚未汇总"}</span>
         <span className="inline-flex items-center gap-0.5 text-foreground/60 transition-colors group-hover:text-foreground">
           打开 <ChevronRight className="size-3" />
         </span>
@@ -1807,7 +1825,8 @@ function ImportantDates({
   events: UpcomingEvent[];
   onPickCase: (caseId: string) => void;
 }) {
-  const prominent = events.filter((e) => eventUrgency(e) !== "normal");
+  const overdue = events.filter(e=>e.daysFromNow<0);
+  const prominent = events.filter((e) => eventUrgency(e) === "urgent");
   const later = events.filter((e) => eventUrgency(e) === "normal");
   // 2026-06-16:固定卡片高度 + 自动向上翻页(5s/页,0.5s 缓动);鼠标悬停暂停、可手动滚动。
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -1820,7 +1839,7 @@ function ImportantDates({
       <div className="mb-3 flex items-baseline justify-between">
         <h2 className="text-sm font-semibold tracking-tight">重要日期</h2>
         <span className="font-mono text-caption uppercase tracking-wider text-muted-foreground">
-          {events.length} EVENTS
+          共 {events.length} 项 · 逾期 {overdue.length} 项
         </span>
       </div>
       {events.length === 0 ? (
@@ -1828,7 +1847,7 @@ function ImportantDates({
           <CalendarClock className="size-6 text-muted-foreground/40" />
           <p className="mt-2 text-xs text-muted-foreground">暂无近期节点</p>
           <p className="mt-1 text-caption text-muted-foreground/70">
-            导入案件后,开庭日 / 保全续封会从关键日期中汇总到这里
+            开庭、上诉、举证及保全等日期在此汇总，识别值请核对原件
           </p>
         </div>
       ) : (
@@ -1853,6 +1872,10 @@ function ImportantDates({
               ))}
             </ul>
           )}
+          {overdue.length > 0 && <details className="text-sm">
+            <summary className="cursor-pointer text-red-700 dark:text-red-300">逾期待核对（{overdue.length}）</summary>
+            <ul>{overdue.map((e,i)=><EventRow key={i} e={e} variant="compact" onPick={()=>onPickCase(e.caseId)}/>)}</ul>
+          </details>}
           {later.length > 0 && (
             <div>
               {prominent.length > 0 && (
@@ -2576,7 +2599,8 @@ function buildCaseRow(
     return {
       caseData,
       status,
-      statusOptions: CRIMINAL_STATUS_OPTIONS,
+      statusOptions: caseData.archived_at ? CRIMINAL_STATUS_OPTIONS :
+        [...CRIMINAL_STATUS_OPTIONS, { id:"closed",label:"办结并归档",color:"bg-slate-500",order:100,domain:"criminal" }],
       isStatusManual: Boolean(currentStage),
       display: buildCaseDisplay(caseData, criminalProfile, criminalContacts, currentStage),
       nearestHearing: null,
@@ -2759,67 +2783,14 @@ function findNearestFutureHearing(c: Case): string | null {
   return best;
 }
 
+function importantOrder(a:UpcomingEvent,b:UpcomingEvent) {
+  const rank=(e:UpcomingEvent)=>e.daysFromNow===0 ? 0 : e.daysFromNow>0 ? 1 : 2;
+  return rank(a)-rank(b) || a.daysFromNow-b.daysFromNow || Number(b.kind==="hearing")-Number(a.kind==="hearing");
+}
+
 function buildUpcomingEvents(cases: Case[]): UpcomingEvent[] {
-  const events: UpcomingEvent[] = [];
-  const now = todayDate();
-  for (const c of cases) {
-    const caseName = getCaseDisplayName(c);
-    let nearestHearing: UpcomingEvent | null = null;
-    for (const kd of readKeyDates(c)) {
-      if (kd.event?.includes("开庭") && kd.date) {
-        const d = parseDate(kd.date);
-        if (d) {
-          const daysFromNow = diffDays(d, now);
-          if (daysFromNow >= 0 && daysFromNow <= 365) {
-            if (!nearestHearing || daysFromNow < nearestHearing.daysFromNow) {
-              nearestHearing = {
-                kind: "hearing",
-                date: kd.date,
-                daysFromNow,
-                type: kd.event,
-                note: kd.note ?? null,
-                caseName,
-                caseId: c.id,
-                court: c.agg_court,
-              };
-            }
-          }
-        }
-      }
-      // 2026-06-14:重要提醒只留"开庭 + 续封/保全"两类真要紧的。其余到期项
-      // (上诉期/举证期限等)交给底下日程日历显示,这里不重复堆。
-      if (kd.expires_at && PRESERVATION_RE.test(kd.event ?? "到期")) {
-        const d = parseDate(kd.expires_at);
-        if (d) {
-          const daysFromNow = diffDays(d, now);
-          if (daysFromNow >= -30 && daysFromNow <= 365) {
-            events.push({
-              kind: "deadline",
-              date: kd.expires_at,
-              daysFromNow,
-              type: kd.event ?? "到期",
-              note: kd.note ?? null,
-              caseName,
-              caseId: c.id,
-              court: c.agg_court,
-            });
-          }
-        }
-      }
-    }
-    if (nearestHearing) events.push(nearestHearing);
-  }
-  const rank = { overdue: 0, urgent: 1, normal: 2 } as const;
-  return events
-    .sort((a, b) => {
-      const ra = rank[eventUrgency(a)];
-      const rb = rank[eventUrgency(b)];
-      if (ra !== rb) return ra - rb;
-      if (a.daysFromNow !== b.daysFromNow) return a.daysFromNow - b.daysFromNow;
-      if (a.kind !== b.kind) return a.kind === "hearing" ? -1 : 1;
-      return 0;
-    })
-    .slice(0, 12);
+  return buildAllCalendarEvents(cases).filter(e=>e.daysFromNow<=365 &&
+    (e.kind==="hearing" ? e.daysFromNow>=0 : e.daysFromNow>=-30)).sort(importantOrder);
 }
 
 function buildAllCalendarEvents(cases: Case[]): UpcomingEvent[] {

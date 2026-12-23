@@ -1,5 +1,5 @@
-pub mod chat;
 pub mod app_shutdown;
+pub mod chat;
 pub mod contract_draft;
 pub mod contract_review;
 pub mod court_filing_env;
@@ -25,6 +25,7 @@ pub mod llm;
 pub mod local_kb;
 pub mod lpr;
 pub mod proc_util;
+pub mod volume;
 // 私人专属功能 Rust 侧(双轨发布模型)。开源仓此文件为桩(命令返回 Err),照样编译。
 pub mod case_bundle;
 pub mod credentials;
@@ -304,6 +305,14 @@ async fn set_case_fee_deleted(
     deleted: bool,
 ) -> Result<db::case_fees::CaseFee, String> {
     db::case_fees::set_deleted(pool.inner(), &id, deleted).await
+}
+
+#[tauri::command]
+async fn close_archive(
+    pool: tauri::State<'_, SqlitePool>,
+    input: db::case_lifecycle::CaseLifecycleInput,
+) -> Result<Case, String> {
+    db::case_lifecycle::close_archive(pool.inner(), input).await
 }
 
 #[tauri::command]
@@ -1792,7 +1801,7 @@ async fn search_in_document(
         .map_err(db_err)?
         .ok_or_else(|| "文档不存在".to_string())?;
     let path = doc.extracted_text_path.ok_or_else(|| {
-        "这份材料还没抽取过文字,无法搜索(可能是跳过抽取的证据/图片)。".to_string()
+        "这份材料暂无可检索的正文。可直接翻阅原件，或在材料预检中核对识别范围。".to_string()
     })?;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("读取抽取文本失败:{e}"))?;
     Ok(doc_search::search_pages(&text, &query, 50))
@@ -4811,6 +4820,7 @@ async fn yuandian_basic_query(
         &case_id,
         &llm_config,
         &orch.raw_files,
+        orch.scope_revision,
     )
     .await;
 
@@ -6973,7 +6983,9 @@ pub fn run() {
                 update_lifecycle::UpdateShutdownCoordinator::start(pool.clone())
                     .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
             app.manage(pool);
-            app.manage(std::sync::Arc::new(app_shutdown::ShutdownCoordinator::default()));
+            app.manage(std::sync::Arc::new(
+                app_shutdown::ShutdownCoordinator::default(),
+            ));
             app.manage(update_coordinator);
             // chat 模块全局 cancel 注册表(V0.1.13+)
             app.manage(chat::ChatCancelRegistry::default());
@@ -7045,6 +7057,7 @@ pub fn run() {
             list_case_fees,
             upsert_case_fee,
             set_case_fee_deleted,
+            close_archive,
             close_case,
             reopen_case,
             archive_case,
@@ -7069,6 +7082,19 @@ pub fn run() {
             distill_case_experience,
             yuandian_basic_query,
             yuandian_deep_dive,
+            volume::preview_case_volume,
+            volume::export_case_volume,
+            db::hearings::hearing_board,
+            db::hearings::create_hearing,
+            db::hearings::hearing_entries,
+            db::hearings::save_hearing_note,
+            db::hearings::verify_hearing_page,
+            db::hearings::add_hearing_todo,
+            db::personal_review::get_case_review,
+            db::personal_review::confirm_case_deadline,
+            db::personal_review::save_case_scope,
+            db::personal_review::decide_case_payment,
+            db::personal_review::decide_case_date,
             add_payment,
             list_payments,
             delete_payment,
@@ -7277,6 +7303,8 @@ pub fn run() {
             export_filing_docx,
             // 合同审查(非诉 tab)
             contract_review::review_contract_docx,
+            contract_review::amounts::check_contract_amounts,
+            contract_review::stop_contract_review,
             contract_review::convert_doc_to_docx,
             contract_review::export_contract_opinion_docx,
             contract_review::export_contract_redline_docx,

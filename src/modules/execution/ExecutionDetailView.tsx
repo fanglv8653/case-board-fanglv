@@ -1,3 +1,4 @@
+import { CaseReviewPanel } from "@/components/CaseReviewPanel";
 /**
  * 执行案件详情视图(2026-05-24 j-6)。
  *
@@ -350,13 +351,14 @@ export function ExecutionDetailView({
       async () => {
         try {
           const r = await globalExtractCase(current.id);
-          if (r.error) {
-            alert(`报告生成失败:${r.error}`);
+          if (!r.table_ok) {
+            alert(r.error || "本次未更新案件资料");
             return;
           }
           const fresh = await getCaseWithDocs(current.id);
           setCurrent(fresh.case);
-          if (fresh.case.case_report_path) setReportOpen(true);
+          if (r.error || !r.report_ok) alert(r.error || "画像已更新，但报告未生成");
+          if (r.report_ok && fresh.case.case_report_path) setReportOpen(true);
         } catch (e) {
           alert(`报告生成失败:${e}`);
         }
@@ -649,6 +651,8 @@ export function ExecutionDetailView({
             />
           )}
 
+          <CaseReviewPanel key={current.id} caseId={current.id} refresh={current.agg_computed_at} execution
+            onReload={()=>{void listPayments(current.id).then(setPayments).catch(e=>alert("重新读取还款记录失败。"+e))}} />
           {/* 还款记录 */}
           <PaymentsCard
             payments={payments}

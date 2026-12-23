@@ -86,6 +86,8 @@ pub struct InstancePartyRole {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RepaymentExtract {
+    #[serde(default)]
+    pub reference_no: Option<String>,
     pub amount: Option<f64>,     // 元
     pub paid_at: Option<String>, // YYYY-MM-DD
     pub payer: Option<String>,
@@ -125,7 +127,7 @@ pub struct KeyDate {
     pub event: String,
     pub note: Option<String>,
     /// 2026-05-24 k-9:有"到期"概念的事件(保全 / 续封 / 上诉期 / 还款期 等)的失效日期。
-    /// LLM 应用知识自动算:动产/资金保全 1 年、不动产/股权 3 年;续封同期;判决书上诉期 15 天。
+    /// 仅摘录有来源的明确截止日，期限须按人、文书和送达情况人工复核。
     /// 没"到期"概念(立案 / 开庭 / 调解结案等)填 null。
     pub expires_at: Option<String>,
 }
@@ -182,7 +184,7 @@ const SYSTEM_PROMPT_COMBINED: &str = r###"你是资深律师助理,精通法律�
     "summary": "案件一句话概括(50 字内)",
     "our_side": "我方代理立场:原告方/被告方/第三人/反诉混合/null",
     "instances": [{"level":"一审","case_no":"该审级案号或null","authority":"该审级承办机关全称或null","authority_type":"法院或仲裁委或其他","handlers":[{"name":"姓名或null","role":"审判员/仲裁员/书记员","phone":null}],"party_roles":[{"name":"张三","role":"该审级称谓(原告/被告/上诉人/被上诉人/申请人/被申请人)","is_our_side":true,"note":"原审被告 等文书自带对应关系或null"}],"filed_at":"YYYY-MM-DD或null","result":"该审级结果或null","note":"发回重审等边缘情况说明或null"}],
-    "repayments": [{"amount":100000,"paid_at":"YYYY-MM-DD或null","payer":"付款人或null","note":"来源说明(如 银行转账截图)或null"}]
+    "repayments": [{"amount":100000,"paid_at":"YYYY-MM-DD或null","payer":"付款人或null","reference_no":"凭证流水号或null","note":"原件文件名和页码，无法定位填null"}]
   },
   "report_md": "## 案件概况\n...完整 Markdown 报告..."
 }
@@ -208,8 +210,7 @@ const SYSTEM_PROMPT_COMBINED: &str = r###"你是资深律师助理,精通法律�
 6. key_dates 只列办案过程节点(立案/开庭/调解/判决/上诉/二审开庭/二审判决/执行立案/申请保全/续封/还款期),不要 LPR/违约金计算/数字大写等噪音
 7. key_dates.expires_at(有"到期"概念的事件填,无则 null):
    - **保全 / 续封**:动产 / 资金 / 银行账户 = date + 1 年;不动产 / 股权 / 其他财产权 = date + 3 年(从 note 或上下文判断保全标的类型)
-   - **判决书上诉期**:date + 15 天(民事一审)
-   - **裁定书上诉期**:date + 10 天
+   - 上诉期逐一列明当事人、可上诉文书、送达日和证据文件页码。date 仅填实际送达日，缺失则 null。禁止用落款日替代。expires_at 只抄明确记载的截止日，不推算。缺失时仍列为待核实，note 写明当事人和原页。
    - **调解书 / 一审终审 / 二审判决**:无上诉期,填 null
    - **还款期**(调解约定分期付款):每一期都单独列一条,expires_at = date 本身
    - **立案 / 开庭 / 调解 / 判决书签发**:无到期,填 null

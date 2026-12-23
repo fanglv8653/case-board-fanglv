@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import {invoke} from "@tauri-apps/api/core";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -261,6 +262,10 @@ export function ContractReviewTool() {
   const [sourcesVerified, setSourcesVerified] = useState(false);
   const [lawyerConfirmed, setLawyerConfirmed] = useState(false);
 
+  type AmountRow={at:string;source:string;result:string;delta_fen:number|null};
+  const [amounts,setAmounts]=useState<AmountRow[]>();
+  const [checking,setChecking]=useState(false);
+  const [jobId,setJobId]=useState("");
   const [reviewing, setReviewing] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [converting, setConverting] = useState(false);
@@ -272,7 +277,9 @@ export function ContractReviewTool() {
   const [researchOpen, setResearchOpen] = useState(false);
   const [researchSeed, setResearchSeed] = useState<ContractResearchSeed | null>(null);
 
-  const busy = reviewing || exporting || converting;
+  const busy = checking || reviewing || exporting || converting;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const fileName = docxPath ? docxPath.split(/[\\/]/).pop() : null;
   const contractName = resp?.contract_name || fileName || null;
   const contractType = resp?.result.contract_type || hint.trim() || null;
@@ -311,6 +318,7 @@ export function ContractReviewTool() {
 
     const ext = extOf(path);
     if (ext === DIRECT_EXT) {
+      setAmounts(undefined);
       setDocxPath(path);
       return;
     }
@@ -320,6 +328,7 @@ export function ContractReviewTool() {
       setBusyMsg(`正在把 .${ext} 转成 .docx…`);
       try {
         const converted = await convertDocToDocx(path);
+        setAmounts(undefined);
         setDocxPath(converted);
         setBusyMsg("已完成格式转换，可以开始审查。");
         window.setTimeout(() => setBusyMsg(""), 3000);
@@ -354,6 +363,7 @@ export function ContractReviewTool() {
     let unlisten: UnlistenFn | undefined;
     getCurrentWebview()
       .onDragDropEvent((event) => {
+        if (busyRef.current) return;
         const payload = event.payload;
         if (payload.type === "enter" || payload.type === "over") {
           setDragging(true);
@@ -389,6 +399,8 @@ export function ContractReviewTool() {
     setExportMode("draft");
     setBusyMsg("正在通读合同并执行三层审查，通常需要 30-90 秒。");
     try {
+      const id=crypto.randomUUID();
+      setJobId(id);
       const result = await reviewContractDocx(
         docxPath,
         stance,
@@ -398,12 +410,14 @@ export function ContractReviewTool() {
         transactionStage,
         negotiability,
         attachmentNote.trim(),
+        id,
       );
       setResp(result);
     } catch (e) {
       setError(formatError(e));
     } finally {
       setReviewing(false);
+      setJobId("");
       setBusyMsg("");
     }
   }
@@ -524,10 +538,9 @@ export function ContractReviewTool() {
         <div className="flex items-start gap-2.5">
           <ShieldAlert className="mt-0.5 size-4 shrink-0 text-sky-600 dark:text-sky-400" />
           <div className="text-sm leading-relaxed text-foreground">
-            上传或拖入一份合同后，系统会按“交易结构 / 文本形式 / 条款语言”三层执行审查，输出分级风险清单、审查结论、
-            推荐修改措辞，并保留原有的意见书导出与修订批注版导出链路。
+            选择或拖入合同后，可先在本机核对金额。点击“开始审查”才会按现有设置调用模型，审查交易结构、文本形式和条款内容。
             <span className="mt-1 block text-xs text-muted-foreground">
-              本轮新增的“法律检索”入口只做合同审查场景内的最小辅助，不接入案件聊天外壳，也不写入聊天历史。
+              法律检索结果仅在合同审查中展示，不写入案件聊天历史。
             </span>
           </div>
         </div>
@@ -700,6 +713,16 @@ export function ContractReviewTool() {
       </section>
 
       <div className="flex flex-wrap items-center gap-3">
+        <Button variant="outline" disabled={!docxPath || busy} onClick={async()=>{
+          setChecking(true);setError(null);setAmounts(undefined);
+          try{setAmounts(await invoke<AmountRow[]>("check_contract_amounts",{docxPath}))}
+          catch(e){setError(formatError(e))}finally{setChecking(false)}
+        }}>{checking?"正在核算…":"本地核对金额"}</Button>
+        {jobId&&<Button variant="outline" onClick={async()=>{
+          try{const ok=await invoke<boolean>("stop_contract_review",{jobId});
+            if(!ok)setError("任务尚未启动或已结束，请核对状态。")
+          }catch(e){setError(formatError(e))}
+        }}>停止审查</Button>}
         <Button onClick={handleReview} disabled={!docxPath || busy}>
           {reviewing ? <Loader2 className="size-4 animate-spin" /> : <ShieldAlert className="size-4" />}
           开始审查
@@ -711,6 +734,15 @@ export function ContractReviewTool() {
         {busyMsg && <span className="text-xs text-muted-foreground">{busyMsg}</span>}
       </div>
 
+      {amounts&&<section className="space-y-2 rounded-lg border p-4 text-sm">
+        <h3 className="font-semibold">本地核对 · {amounts.filter(x=>x.delta_fen!==0).length} 项需复核</h3>
+        <p className="text-xs text-muted-foreground">仅核对相邻人民币大小写、含整数数量的简单单价表与分项合计。段落编号含空段。图片、复杂表格及其他金额仍需人工核对。</p>
+        {!amounts.length&&<p>未找到可自动核算的金额组合。</p>}
+        {amounts.map((r,i)=><details open={r.delta_fen!==0} key={i} className="border-t pt-2">
+          <summary className={r.delta_fen!==0?"cursor-pointer text-amber-700":"cursor-pointer"}>{r.at} · {r.result}</summary>
+          <p className="my-2 whitespace-pre-wrap break-all rounded-md bg-muted p-2">{r.source}</p>
+        </details>)}
+      </section>}
       {error && (
         <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
           <p className="font-medium">执行失败</p>

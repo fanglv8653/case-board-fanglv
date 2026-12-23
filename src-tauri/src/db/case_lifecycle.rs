@@ -95,6 +95,10 @@ pub async fn restore_case(pool: &SqlitePool, input: CaseLifecycleInput) -> Resul
     change_lifecycle(pool, input, "restore").await
 }
 
+pub async fn close_archive(pool: &SqlitePool, input: CaseLifecycleInput) -> Result<Case, String> {
+    change_lifecycle(pool, input, "close_archive").await
+}
+
 async fn change_lifecycle(
     pool: &SqlitePool,
     input: CaseLifecycleInput,
@@ -115,6 +119,23 @@ async fn change_lifecycle(
     let (previous_status, archived_at) =
         row.ok_or_else(|| "CASE_NOT_FOUND: 案件不存在".to_string())?;
 
+    let mut previous_status = previous_status;
+    let action = if action == "close_archive" {
+        if archived_at.is_some() {
+            return Err("案件已归档".into());
+        }
+        if previous_status != "closed" {
+            sqlx::query("UPDATE cases SET management_status='closed', management_status_source='manual', closed_at=?,updated_at=datetime('now') WHERE id=?")
+                .bind(&occurred_at).bind(&input.case_id).execute(&mut *tx).await.map_err(|e|e.to_string())?;
+            sqlx::query("INSERT INTO case_archive_audits(id,case_id,action,occurred_at,note,previous_management_status,new_management_status) VALUES(?,?,'close',?,?,?,'closed')")
+                .bind(Uuid::new_v4().to_string()).bind(&input.case_id).bind(&occurred_at).bind(&note).bind(&previous_status)
+                .execute(&mut *tx).await.map_err(|e|e.to_string())?;
+            previous_status = "closed".into();
+        }
+        "archive"
+    } else {
+        action
+    };
     let new_status = match action {
         "close" => {
             if archived_at.is_some() {

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use super::docs::resolve_doc;
 use super::{require_str, Tool, ToolContext, ToolError, ToolResult};
-use crate::db::documents::list_documents_by_case;
+use crate::db::documents::analysis_documents;
 
 pub struct ReextractDocument;
 
@@ -57,7 +57,7 @@ impl Tool for ReextractDocument {
             )
         })?;
 
-        let docs = list_documents_by_case(ctx.pool, case_id).await?;
+        let docs = analysis_documents(ctx.pool, case_id).await?;
         let doc = resolve_doc(docs, key)?;
 
         // AI 产物(分析报告 / 起草的文书)没有原始文件可 OCR,挡掉避免无意义重抽。

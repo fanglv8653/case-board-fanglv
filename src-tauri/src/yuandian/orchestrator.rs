@@ -102,6 +102,7 @@ pub async fn exec_stance_for_case(pool: &SqlitePool, case_id: &str) -> ExecStanc
 /// 编排结果汇报(给前端 Toast + 给 LLM 评估用)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestratorReport {
+    pub scope_revision: i64,
     pub case_id: String,
     pub subjects: Vec<Subject>,
     /// 每个 subject 的 raw 文件相对路径列表(相对于 external/<case_id>/yuandian_raw/)
@@ -137,7 +138,36 @@ pub async fn basic_query(
 
     // Phase 2:按执行立场选查询对象。债权人模式查对方(被执行人);债务人模式查我方客户(做暴露面自查)。
     let stance = exec_stance_for_case(pool, case_id).await;
-    let subjects = extract_target_subjects(party_json.as_deref(), stance);
+    let mut subjects = extract_target_subjects(party_json.as_deref(), stance);
+    let (revision, scope) = crate::db::personal_review::scope(pool, case_id).await?;
+    if !scope.represented.is_empty() {
+        let names = &scope.represented;
+        let people: Vec<serde_json::Value> =
+            serde_json::from_str(party_json.as_deref().unwrap_or("[]"))
+                .map_err(|_| "当事人资料不完整")?;
+        for name in names {
+            if people
+                .iter()
+                .filter(|v| v["name"].as_str().map(str::trim) == Some(name.as_str()))
+                .count()
+                != 1
+            {
+                return Err("实际代理人选未列入当事人名单或存在同名，请人工核对后再查询".into());
+            }
+        }
+        match stance {
+            ExecStance::Debtor => {
+                subjects.retain(|s| names.contains(&s.name));
+                if names
+                    .iter()
+                    .any(|n| subjects.iter().filter(|s| &s.name == n).count() != 1)
+                {
+                    return Err("实际代理对象与查询名单不一致，请核对姓名及角色".into());
+                }
+            }
+            ExecStance::Creditor => subjects.retain(|s| !names.contains(&s.name)),
+        }
+    }
     if subjects.is_empty() {
         let who = match stance {
             ExecStance::Creditor => "被执行人",
@@ -157,6 +187,9 @@ pub async fn basic_query(
     let mut failures = Vec::new();
 
     for subject in &subjects {
+        if crate::db::personal_review::scope(pool, case_id).await?.0 != revision {
+            return Err("代理范围变更，查询已停止".into());
+        }
         crate::dlog!(
             "[yuandian] case={} subject={:?} kind={:?}",
             case_id,
@@ -191,6 +224,7 @@ pub async fn basic_query(
     }
 
     Ok(OrchestratorReport {
+        scope_revision: revision,
         case_id: case_id.to_string(),
         subjects,
         raw_files,

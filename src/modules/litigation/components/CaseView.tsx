@@ -51,6 +51,10 @@ import {
 } from "./editor/DocumentWritingPane";
 import { ErrorState, LoadingState, NoDocsHint } from "./StatusViews";
 import { SourceFilesSection } from "./SourceFilesSection";
+import { CaseVolume } from "@/components/CaseVolume";
+import { HearingPanel } from "./HearingPanel";
+import { CaseReviewPanel } from "@/components/CaseReviewPanel";
+import { CriminalDefenseWorkspace } from "./criminal/CriminalDefenseWorkspace";
 import { MaterialQueueControl } from "./MaterialQueueControl";
 
 /* ------------------------------------------------------------------ */
@@ -125,6 +129,9 @@ export function CaseView({
   // Phase 3:文档标记(重要/忽略 + 原被告)。按案件加载,标记后重载。
   const [tags, setTags] = useState<DocumentTag[]>([]);
   const caseId = selectedCase?.id;
+  const [hearingCase, setHearingCase] = useState<string>();
+  useEffect(() => setHearingCase(undefined), [caseId]);
+  const [readingCase,setReadingCase]=useState<string>();
   const reloadTags = useCallback(async () => {
     if (!caseId) {
       setTags([]);
@@ -262,10 +269,11 @@ export function CaseView({
   const handleReextract = async (doc: Document) => {
     try {
       await reextractDocument(doc.id);
+      window.dispatchEvent(new Event("caseboard:queue-updated"));
       // 2026-06-13(胡彬律师反馈):重识别不再自动跑全案分析(省钱)。
       // 多个文档逐个重识别完后,手动点一次「重新分析」更新画像即可。
       toast(
-        `已开始重新识别「${doc.filename}」· 识别完(可多个一起)后点「重新分析」更新画像`,
+        `已排队重新识别「${doc.filename}」· 识别完(可多个一起)后点「重新分析」更新画像`,
         "success",
       );
       onReloadCase();
@@ -278,8 +286,9 @@ export function CaseView({
   const handleReextractDewatermark = async (doc: Document) => {
     try {
       await reextractDocumentDewatermark(doc.id);
+      window.dispatchEvent(new Event("caseboard:queue-updated"));
       toast(
-        `已对「${doc.filename}」去水印重新识别(PP-OCRv6)· 识别完点「重新分析」更新画像`,
+        `已排队对「${doc.filename}」去水印重新识别(PP-OCRv6)· 识别完点「重新分析」更新画像`,
         "success",
       );
       onReloadCase();
@@ -297,11 +306,11 @@ export function CaseView({
     toast("已开始重新分析全案(通常 1~3 分钟),期间可继续其他操作", "info");
     try {
       const r = await globalExtractCase(selectedCase.id);
-      if (r.table_ok) {
-        toast("✓ 全案分析完成,画像已更新", "success");
-        onReloadCase();
+      if (r.table_ok) onReloadCase();
+      if (r.error || !r.table_ok || !r.report_ok) {
+        toast(r.error || "未完成全部步骤，请核对画像及报告", r.table_ok || domain==="criminal" ? "info":"error");
       } else {
-        toast(`全案分析失败:${r.error ?? "未知原因"}`, "error");
+        toast("画像已更新，报告已保存。还款及日期变动请在本案复核。", "success");
       }
     } catch (e) {
       toast(`全案分析失败:${e}`, "error");
@@ -333,27 +342,6 @@ export function CaseView({
       <header className="border-b border-border bg-card/50 px-8 py-5">
         <div className="mx-auto flex max-w-6xl items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
-            <button
-              type="button"
-              onClick={() => onCaseLifecycle(selectedCase?.archived_at ? "restore" : selectedCase?.management_status === "closed" ? "archive" : "close")}
-              disabled={!selectedCase}
-              className="rounded p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-30"
-              title={selectedCase?.archived_at ? "从归档恢复" : selectedCase?.management_status === "closed" ? "归档案件" : "标记办结"}
-              aria-label={selectedCase?.archived_at ? "从归档恢复" : selectedCase?.management_status === "closed" ? "归档案件" : "标记办结"}
-            >
-              {selectedCase?.archived_at ? <RotateCcw className="size-4" /> : selectedCase?.management_status === "closed" ? <Archive className="size-4" /> : <CheckCircle2 className="size-4" />}
-            </button>
-            {selectedCase?.management_status === "closed" && !selectedCase.archived_at && (
-            <button
-              type="button"
-              onClick={() => onCaseLifecycle("reopen")}
-              className="rounded p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-              title="恢复在办"
-              aria-label="恢复在办"
-            >
-              <RotateCcw className="size-4" />
-            </button>
-            )}
             <button
               type="button"
               onClick={onGoHome}
@@ -422,6 +410,8 @@ export function CaseView({
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            <Button size="sm" variant="outline" disabled={!selectedCase || loading || !!error}
+              onClick={() => setHearingCase(caseId)}>庭审辅助</Button>
             {/* 「📖 案件分析报告」醒目主按钮 — 没报告也能点(点击触发抽取 + 完成后自动弹) */}
             <Button
               size="sm"
@@ -441,6 +431,28 @@ export function CaseView({
               )}
               {reportLoading ? "生成中…" : "案件报告"}
             </Button>
+            <button
+              type="button"
+              onClick={() => onCaseLifecycle(selectedCase?.archived_at ? "restore" : selectedCase?.management_status === "closed" ? "archive" : "close")}
+              disabled={!selectedCase}
+              className="inline-flex items-center gap-1.5 rounded-md border px-3 py-2 text-sm text-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-30"
+              title={selectedCase?.archived_at ? "从归档恢复" : selectedCase?.management_status === "closed" ? "归档案件" : "标记办结"}
+              aria-label={selectedCase?.archived_at ? "从归档恢复" : selectedCase?.management_status === "closed" ? "归档案件" : "标记办结"}
+            >
+              {selectedCase?.archived_at ? <RotateCcw className="size-4" /> : selectedCase?.management_status === "closed" ? <Archive className="size-4" /> : <CheckCircle2 className="size-4" />}
+              {selectedCase?.archived_at ? "从归档恢复" : selectedCase?.management_status === "closed" ? "归档案件" : "标记办结"}
+            </button>
+            {selectedCase?.management_status === "closed" && !selectedCase.archived_at && (
+            <button
+              type="button"
+              onClick={() => onCaseLifecycle("reopen")}
+              className="rounded p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              title="恢复在办"
+              aria-label="恢复在办"
+            >
+              <RotateCcw className="size-4" />
+            </button>
+            )}
             <button
               type="button"
               onClick={handleDistill}
@@ -514,6 +526,11 @@ export function CaseView({
           </div>
         </div>
       </header>
+      {selectedCase && hearingCase === selectedCase.id && (
+        <HearingPanel key={selectedCase.id} caseId={selectedCase.id} caseName={getCaseDisplayName(selectedCase)}
+          criminal={domain === "criminal"} archived={!!selectedCase.archived_at} documents={documents}
+          onOpen={onOpenDoc} onClose={() => setHearingCase(undefined)} />
+      )}
 
       {/*
         Body + 右侧 AI 助手(2026-05-27 V0.1.13+)。
@@ -535,6 +552,9 @@ export function CaseView({
             <div className="mx-auto max-w-6xl px-8 py-6">
               {loading && <LoadingState />}
               {error && !loading && <ErrorState message={error} />}
+              {!loading && !error && selectedCase && (
+                <CaseReviewPanel key={selectedCase.id} refresh={selectedCase.agg_computed_at} caseId={selectedCase.id} onReload={onReloadCase} />
+              )}
               {!loading && !error && documents.length === 0 && <NoDocsHint />}
               {!loading &&
                 !error &&
@@ -590,6 +610,13 @@ export function CaseView({
 
                   {/* 原文件(默认折叠) */}
                   <MaterialQueueControl caseId={selectedCase.id} />
+                  {domain === "criminal" && (
+                    <details key={selectedCase.id} onToggle={e=>{if(e.currentTarget.open)setReadingCase(selectedCase.id)}}>
+                      <summary className="cursor-pointer py-2 text-sm font-semibold">按争点阅卷</summary>
+                      {readingCase===selectedCase.id && <CriminalDefenseWorkspace caseId={selectedCase.id} documents={documents.filter(d=>!d.is_ai_artifact)} onOpenDocument={onOpenDoc} readingOnly />}
+                    </details>
+                  )}
+                  <CaseVolume key={selectedCase.id} caseId={selectedCase.id} documents={documents} onOpen={onOpenDoc} />
                   <SourceFilesSection
                     total={documents.length}
                     aiArtifacts={aiArtifacts}

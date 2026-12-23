@@ -60,6 +60,9 @@ pub struct MaterialProcessingItem {
     pub document_id: Option<String>,
     pub ordinal: i64,
     pub status: String,
+    pub text_only_retry: bool,
+    pub ocr_succeeded: bool,
+    pub skipped_execution: bool,
     pub claim_token: Option<String>,
     pub claimed_at: Option<String>,
     pub completed_at: Option<String>,
@@ -265,6 +268,20 @@ pub async fn create_batch(
     case_id: &str,
     items: &[MaterialQueueItemInput],
 ) -> Result<MaterialBatchDetail, String> {
+    create_checked_batch(pool, case_id, items, None).await
+}
+
+pub(crate) struct RetryOptions {
+    pub cache_ids: std::collections::HashSet<String>,
+    pub backend: Option<String>,
+}
+
+pub(crate) async fn create_checked_batch(
+    pool: &SqlitePool,
+    case_id: &str,
+    items: &[MaterialQueueItemInput],
+    retry: Option<&RetryOptions>,
+) -> Result<MaterialBatchDetail, String> {
     if items.is_empty() {
         return Err("识别批次至少需要一份材料".to_string());
     }
@@ -298,6 +315,22 @@ pub async fn create_batch(
                 item.source_path
             ));
         }
+        let mut cache_only = false;
+        if let Some(doc) = item.document_id.as_deref() {
+            let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM recognition_allowed WHERE id=? AND case_id=? AND source_path=?)")
+                .bind(doc).bind(case_id).bind(&item.source_path).fetch_one(&mut *tx).await.map_err(|e|e.to_string())?;
+            if !ok {
+                return Err("材料已忽略、移除或未经授权，请刷新材料范围".into());
+            }
+            if let Some(options) = retry {
+                cache_only = options.cache_ids.contains(doc);
+                let changed=sqlx::query("UPDATE documents SET extraction_status='pending',last_error=NULL,ocr_backend_override=? WHERE id=? AND NOT EXISTS (SELECT 1 FROM material_processing_items WHERE document_id=? AND status IN ('running','queued','paused','recovery_required'))")
+                    .bind(&options.backend).bind(doc).bind(doc).execute(&mut *tx).await.map_err(|e|e.to_string())?;
+                if changed.rows_affected() != 1 {
+                    return Err("有材料正在处理或等待恢复，请先处理原批次".into());
+                }
+            }
+        }
         let item_id = Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO material_processing_items \
@@ -313,6 +346,13 @@ pub async fn create_batch(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+        if cache_only {
+            sqlx::query("UPDATE material_processing_items SET text_only_retry=1 WHERE id=?")
+                .bind(&item_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         insert_event(
             &mut tx,
             &batch_id,
@@ -370,7 +410,7 @@ pub async fn list_material_processing_batches(
         "SELECT id,case_id,status,error_category,error_summary,created_at,started_at,\
          finished_at,updated_at FROM material_processing_batches \
          WHERE (?1 IS NULL OR case_id=?1) AND (?2 IS NULL OR status=?2) \
-         ORDER BY created_at DESC,id DESC",
+         ORDER BY created_at DESC,rowid DESC",
     )
     .bind(case_id)
     .bind(status)
@@ -393,7 +433,7 @@ pub async fn get_batch_detail(
     .map_err(|e| e.to_string())?
     .ok_or_else(|| "识别批次不存在".to_string())?;
     let items = sqlx::query_as(
-        "SELECT id,batch_id,case_id,source_path,document_id,ordinal,status,claim_token,\
+        "SELECT id,batch_id,case_id,source_path,document_id,ordinal,status,text_only_retry,ocr_succeeded,skipped_execution,claim_token,\
          claimed_at,completed_at,error_category,error_summary,created_at,updated_at \
          FROM material_processing_items WHERE batch_id=?1 ORDER BY ordinal,id",
     )
@@ -769,7 +809,7 @@ pub async fn claim_next(
            AND status='queued' \
            AND EXISTS(SELECT 1 FROM material_processing_batches b \
                       WHERE b.id=?2 AND b.status='running') \
-         RETURNING id,batch_id,case_id,source_path,document_id,ordinal,status,claim_token,\
+         RETURNING id,batch_id,case_id,source_path,document_id,ordinal,status,text_only_retry,ocr_succeeded,skipped_execution,claim_token,\
          claimed_at,completed_at,error_category,error_summary,created_at,updated_at",
     )
     .bind(&token)
@@ -806,7 +846,9 @@ pub async fn execution_allowed(
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM material_processing_items i \
          JOIN material_processing_batches b ON b.id=i.batch_id \
-         WHERE i.id=?1 AND i.claim_token=?2 AND i.status='running' AND b.status='running')",
+         WHERE i.id=?1 AND i.claim_token=?2 AND i.status='running' AND b.status='running'
+           AND (i.document_id IS NULL OR EXISTS(SELECT 1 FROM recognition_allowed a
+                WHERE a.id=i.document_id AND a.source_path=i.source_path AND a.case_id=i.case_id)))",
     )
     .bind(item_id)
     .bind(claim_token)
@@ -858,7 +900,7 @@ async fn settle_item(
          WHERE id=?4 AND claim_token=?5 AND status='running' \
            AND EXISTS(SELECT 1 FROM material_processing_batches b \
                       WHERE b.id=material_processing_items.batch_id AND b.status='running') \
-         RETURNING id,batch_id,case_id,source_path,document_id,ordinal,status,claim_token,\
+         RETURNING id,batch_id,case_id,source_path,document_id,ordinal,status,text_only_retry,ocr_succeeded,skipped_execution,claim_token,\
          claimed_at,completed_at,error_category,error_summary,created_at,updated_at",
     )
     .bind(to_status)
@@ -948,7 +990,7 @@ pub async fn ignore_failed_items(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "识别批次不存在".to_string())?;
     let failed: Vec<MaterialProcessingItem> = sqlx::query_as(
-        "SELECT id,batch_id,case_id,source_path,document_id,ordinal,status,claim_token,\
+        "SELECT id,batch_id,case_id,source_path,document_id,ordinal,status,text_only_retry,ocr_succeeded,skipped_execution,claim_token,\
          claimed_at,completed_at,error_category,error_summary,created_at,updated_at \
          FROM material_processing_items WHERE batch_id=?1 AND status='failed' \
          AND (?2 IS NULL OR error_category=?2) ORDER BY ordinal,id",

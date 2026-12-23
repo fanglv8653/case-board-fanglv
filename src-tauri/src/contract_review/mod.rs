@@ -7,7 +7,52 @@
 //! **Clean-room**:方法论参考杨卫薪律师 contract-copilot(CC BY-NC),prompt / schema / 引擎全自建,
 //! 零照搬其知识 md 与 Python 代码。详见 `docs/提案-合同审查-2026-06-17.md`。
 
+pub mod amounts;
 pub mod analyze;
+use std::sync::{LazyLock, Mutex};
+use tokio::sync::oneshot;
+type Registry = std::collections::HashMap<String, oneshot::Sender<()>>;
+static ACTIVE: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::new()));
+
+struct Ticket(String);
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Ok(mut m) = ACTIVE.lock() {
+            m.remove(&self.0);
+        }
+    }
+}
+fn register(id: String) -> Result<(Ticket, oneshot::Receiver<()>), String> {
+    let mut m = ACTIVE.lock().map_err(|_| "任务状态异常")?;
+    if m.contains_key(&id) {
+        return Err("重复审查任务".into());
+    }
+    let (tx, rx) = oneshot::channel();
+    m.insert(id.clone(), tx);
+    Ok((Ticket(id), rx))
+}
+#[tauri::command]
+pub fn stop_contract_review(job_id: String) -> Result<bool, String> {
+    Ok(ACTIVE
+        .lock()
+        .map_err(|_| "任务状态异常")?
+        .remove(&job_id)
+        .is_some_and(|s| s.send(()).is_ok()))
+}
+#[cfg(test)]
+mod cancel_tests {
+    #[tokio::test]
+    async fn stops_only_selected_job() {
+        let (_a, rx) = super::register("contract-a".into()).unwrap();
+        let (_b, mut other) = super::register("contract-b".into()).unwrap();
+        assert!(super::stop_contract_review("contract-a".into()).unwrap());
+        assert!(rx.await.is_ok());
+        assert!(matches!(
+            other.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+}
 pub mod parse;
 pub mod redline;
 pub mod report;
@@ -52,7 +97,9 @@ pub async fn review_contract_docx(
     transaction_stage: String,
     negotiability: String,
     attachment_note: String,
+    job_id: Option<String>,
 ) -> Result<ContractReviewResponse, String> {
+    let (_ticket, cancel) = register(job_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
     let parsed = parse::parse_contract_docx(&docx_path)?;
     let numbered = parsed.numbered_text();
     if numbered.trim().is_empty() {
@@ -64,7 +111,7 @@ pub async fn review_contract_docx(
     let st = Stance::from_label(&stance);
     let strict = Strictness::from_label(&strictness);
 
-    let result = analyze::review_contract(
+    let review = analyze::review_contract(
         &config,
         &numbered,
         st,
@@ -74,9 +121,12 @@ pub async fn review_contract_docx(
         &transaction_stage,
         &negotiability,
         &attachment_note,
-    )
-    .await
-    .map_err(|e| format!("合同审查失败:{}", e))?;
+    );
+    let result = tokio::select! {
+        biased;
+        _=cancel=>return Err("已停止本地审查，已发出的请求可能仍由服务方处理。".into()),
+        response=review=>response.map_err(|e|format!("合同审查失败:{}",e))?,
+    };
 
     let contract_name = contract_name_from_path(&docx_path);
     let opinion_md = report::build_opinion_md(

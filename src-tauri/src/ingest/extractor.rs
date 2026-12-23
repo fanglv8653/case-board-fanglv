@@ -168,7 +168,16 @@ impl ExtractionExecutionGuard {
         }
     }
 
-    async fn ensure_allowed(&self) -> Result<(), String> {
+    pub(crate) async fn record_outcome(&self, ocr: bool, skipped: bool) -> Result<(), String> {
+        let update=sqlx::query("UPDATE material_processing_items SET ocr_succeeded=MAX(ocr_succeeded,?), skipped_execution=?
+            WHERE id=? AND claim_token=? AND status='running'").bind(ocr).bind(skipped).bind(&self.item_id).bind(&self.claim_token)
+            .execute(&self.pool).await.map_err(|e|e.to_string())?;
+        if update.rows_affected() != 1 {
+            return Err("材料处理状态已变更".into());
+        }
+        Ok(())
+    }
+    pub(crate) async fn ensure_allowed(&self) -> Result<(), String> {
         match crate::db::material_queue::execution_allowed(
             &self.pool,
             &self.item_id,
